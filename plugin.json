@@ -1,0 +1,14 @@
+{
+  "name": "doubao-workers",
+  "displayName": "Doubao DeepSeek Workers",
+  "description": "Use Antigravity as Principal PM & Architect while delegating deep research, cross-file engineering, and verification subtasks to Doubao CLI (DeepSeek V4.1 Flash) over native ACP v1 with real-time thinking visibility, cross-conversation 2-concurrency slot queueing, 10-minute checkpoints, Loop Engineering self-verification, and mid-flight steering.",
+  "version": "2.0.0",
+  "author": "ZenTrade",
+  "homepage": "https://github.com/ZenTrade/doubao-workers",
+  "repository": "https://github.com/ZenTrade/doubao-workers",
+  "suggestedPrompts": [
+    "用只读 worker 梳理这份仓库的鉴权链路并自查交叉核验",
+    "按上下文优先模板给这个模块补齐单测，先自测收敛再交我验收",
+    "用 ephemeral 临时 worker 独立复审当前改动，结束后自动清理云端会话"
+  ]
+}

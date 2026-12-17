@@ -1,0 +1,20 @@
+{
+  "mcpServers": {
+    "doubao": {
+      "command": "node",
+      "args": [
+        "${PLUGIN_ROOT}/server/doubao-mcp-server.mjs"
+      ],
+      "cwd": "${PLUGIN_ROOT}",
+      "env": {
+        "DOUBAO_WORKER_MODEL": "person-deepseek-v4-1-flash-261017",
+        "DOUBAO_WORKER_EFFORT": "high",
+        "DOUBAO_WORKER_TIMEOUT_S": "3600",
+        "DOUBAO_WORKER_IDLE_TIMEOUT_S": "600",
+        "DOUBAO_CHECKPOINT_S": "600",
+        "DOUBAO_MAX_CONCURRENT_JOBS": "2",
+        "DOUBAO_SYNC_WAIT_S": "90"
+      }
+    }
+  }
+}

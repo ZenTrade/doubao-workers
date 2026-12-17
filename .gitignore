@@ -1,0 +1,12 @@
+# 运行时产物与本地配置（不提交到公开仓库）
+sessions.json
+.runtime/
+
+# 日志与临时文件
+*.log
+*.tmp
+
+# 系统 / 依赖 / 覆盖率
+.DS_Store
+node_modules/
+coverage/

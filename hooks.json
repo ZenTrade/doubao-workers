@@ -1,0 +1,42 @@
+{
+  "doubao-compute-guard": {
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "node hooks/guard.mjs",
+        "timeout": 10
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "read_file|view_file|edit_file|write_file|write_to_file|replace_file_content|multi_replace_file_content|run_command",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node hooks/guard.mjs",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "call_mcp_tool|run_command",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node hooks/guard.mjs",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "node hooks/guard.mjs",
+        "timeout": 10
+      }
+    ]
+  }
+}
