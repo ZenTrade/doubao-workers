@@ -11,7 +11,8 @@
  *     - PreInvocation (invocationNum > 0): 若存在未过期标记（10 分钟），注入 systemMessage 强提醒立刻后台挂载 wait_command。
  *     - Stop: 若本轮正常收尾（NO_TOOL_CALL + fullyIdle + 非 continuationActive）却仍存在标记，
  *       先删标记防死循环，再返回 decision="continue" 硬拦截。
- *  1. PreInvocation (invocationNum == 0): 注入轻量路由提醒（覆盖 Plan 与 Execute 双阶段），防止新对话遗忘 doubao_start；
+ *  1. PreInvocation: 不再在 invocationNum == 0 重复注入常驻路由规则（已由 rules/AGENTS.md 命中 Prompt Cache）；
+ *     仅在 invocationNum > 0 且存在待挂载标记时注入即时防漏提醒。
  *  2. PreToolUse:
  *     - read_file / view_file: 仅放行 MCP Schema、Skill 文档、图片/媒体、小体积正文 Artifact；
  *       其余项目源码、文档、日志、爬虫产物与截断步输出一律 deny，转交 doubao_start 深入阅读。
@@ -217,43 +218,10 @@ function hasRecentWaitForJob(payload = {}, jobId, now = Date.now()) {
 
 export function evaluatePreInvocation(payload = {}) {
   const num = Number(payload.invocationNum);
-  if (!Number.isFinite(num)) {
-    return {};
-  }
+  if (!Number.isFinite(num)) return {};
 
-  if (num === 0) {
-    if (payload?.artifactDirectoryPath) {
-      const stateFile = join(payload.artifactDirectoryPath, "scratch", ".doubao_guard_state.json");
-      const key = turnKeyFor(payload);
-      const state = readState(stateFile);
-      if (state.routingInjectedTurnKey === key) {
-        return {};
-      }
-      writeState(stateFile, {
-        ...state,
-        routingInjectedTurnKey: key,
-        updatedAt: new Date().toISOString(),
-      });
-    }
-    return {
-      injectSteps: [
-        {
-          systemMessage: {
-            systemMessage:
-              "【算力路由铁律 · doubao-workers 已启用】\n" +
-              `1. 动态小文件直读预算：单文件 ≤8KB 且单轮累计 ≤2 文件/16KB 由钩子自动放行直读；超限或未知大文件自动 0 字节熔断，请先读 ${SCHEMA_HINT} 后用 doubao_start 委派。改前先确认无跨文件波及，一旦撞闸须带已改文件现状交豆包接力收口。\n` +
-              "2. 轻量 CLI/API 脚本直跑：单次 `curl`、`git`、部署等已有脚本由主控直接 1 行执行（输出 ≤24KB 直接收工）；若输出溢写 >24KB 到 `output.txt`，再把路径交 doubao_start 解析。\n" +
-              "3. Plan 与 Execute 双阶段同步遵守：Plan 阶段大范围/超限摸底用 doubao_start(mode=\"read-only\")；写 <plan> 时跨文件修改与测试套件必须显式规划为 doubao_start(mode=\"write\")。\n" +
-              "4. 模型锁定：日常源码阅读、修改、测试与调研一律委派 doubao_start（动态锁定 DeepSeek V4.1 Flash 系列，自动解析最新版本，禁止切换其他模型）；不配置其他 Worker 自动 fallback。\n" +
-              "5. 省过桥税、真正复用会话与极简自主汇报：doubao_start 默认关闭中途 check-in，仅完工唤醒；派单可预生成随机 `job_id` 同轮并行挂载 `wait-job.mjs <job_id>`（省 1 轮），预计 <45s 的极短快查可按需用同步 `doubao_run(wait_seconds=45)`（2 轮收工）。同一 cwd 连续任务默认复用同一豆包会话。派单明确约束豆包只返回高密度结论（常规修改 ≤1200 字 / 只读调研 ≤1400 字）。完工后严禁粘贴多段原始 curl/HTTP 报文或冗长过程，汇报尽量 ≤15 行，只说「执行结果 + 下一步需要用户做什么」；有明确决策且非高敏/个人偏好审批时直接自主推进。",
-          },
-        },
-      ],
-      terminationBehavior: "",
-    };
-  }
-
-  // 已派单但尚未挂载 wait-job：每次工具结果回传后的模型调用都硬提醒（状态由后续钩子清理，天然幂等）
+  // 常驻路由铁律已由 rules/AGENTS.md 命中 Prompt Cache 注入，此处不再在 num===0 重复追加历史噪声；
+  // 仅当刚调用 doubao_start 且尚未挂载 wait-job 时（num > 0）注入即时防漏挂载提醒。
   if (num > 0 && hasFreshPendingWait(payload)) {
     return {
       injectSteps: [

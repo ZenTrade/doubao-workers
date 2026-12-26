@@ -63,5 +63,5 @@ description: 用本机豆包 CLI（动态锁定 DeepSeek V4.1 Flash 系列、自
 ## 关键默认阈值
 
 - 检查点唤醒：`checkpoint_s = 0`（默认关闭中途 check-in，仅任务结束后自动唤醒；显式传正数秒时启用） | 硬超时：`timeout_s = 3600`（上限 `7200`） | 静默超时：`idle_timeout_s = 600`
-- 看门狗熔断：`max_tool_calls = 80` / `max_consecutive_errors = 5`；默认静默等待模式下 Tier-1 软告警仅写入 `.wait.log` 不打断等待。
+- 看门狗熔断：`max_tool_calls` 默认 `80`（按复杂度按需传：小任务/快查 `50` / 常规 `80` / 7+ 文件大重构 `150`） / `max_consecutive_errors = 5`；默认静默等待模式下 Tier-1 软告警仅写入 `.wait.log` 不打断等待。
 - 服务端输出兜底：`TRUNCATE_AT = 8000` 字，是唯一安全上限；`wait-job` 默认 `CONTENT_PREVIEW_CHARS = 0`，不再二次截断。

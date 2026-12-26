@@ -17,7 +17,7 @@
 - **静默完工唤醒（默认 `checkpoint_s=0`）**：`wait-job.mjs` 心跳只写入 `.wait.log`，不污染主控上下文；默认不中途唤醒，仅任务终态或异常退出时唤醒。显式传 `--checkpoint-s N` 才启用阶段检查点与 `SOFT_ALERT` 提前唤醒，且绝不杀后台任务。
 - **动态小文件直读预算网关**：`hooks/guard.mjs` 自动放行单文件 ≤8KB、单轮 ≤2 文件且累计 ≤16KB 的小文件直读；放行 ≤24KB 的步骤 `output.txt` 与 ≤64KB 的 Worker 报告，超限时自动熔断并要求带现状交接给 `doubao_start`。
 - **`doubao_steer` 盘中同会话纠偏**：先发云端 `session/cancel` 停流，再在同一会话上下文中注入纠偏指令无缝续跑。
-- **原生 `hooks.json` 算力防泄漏护栏**：`PreInvocation` / `PreToolUse` / `PostToolUse` / `Stop` 四钩子联动，拦截主控直接 `read_file` 读超限源码/日志、直接跑重型测试套件、用命令行倾倒本地文件、以及"派了单却忘了挂 `wait-job`"的漏监听；同时对 `ssh` / `adb` / `curl` / here-string 运维命令与管道过滤 stdout 保持放行，并对同轮并行 `job_id + wait-job` 的 30 秒竞态与 `PreInvocation` 重复注入去重。
+- **原生 `hooks.json` 算力防泄漏护栏**：`PreInvocation` / `PreToolUse` / `PostToolUse` / `Stop` 四钩子联动——常驻铁律由命中 Prompt Cache 的 `rules/AGENTS.md` 承担，`PreInvocation` 仅在派单漏挂 `wait-job` 时即时提醒（零每轮历史膨胀）；拦截超限源码直读、重型测试套件、本地重负载扫仓/倾倒，同时放行 `ssh` / `adb` / `curl` / here-string 运维命令与管道过滤 stdout，并对同轮并行 `job_id + wait-job` 竞态做 30 秒保护。
 - **Loop Engineering 自验证与 Principal PM 验收**：派单模板内置 Context-First 结构、`[Loop N · 验证结果]` / `[Loop N · 改进计划]` 自检回报与精简返回契约（常规修改 ≤1,200 字 / 只读调研 ≤1,400 字）；服务端统一以 `TRUNCATE_AT = 8000` 字作为唯一安全上限，完工后走 Principal PM 验收与 Open Questions 追单闭环。
 - **真正按 `cwd` 复用会话**：一项目一常驻会话，默认忽略 ad-hoc `topic`，接管历史 `cwd::*` 绑定并保持精确路径大小写；无法恢复 `acp_session_id` 的破损记录自动跳过；`turns < 8` 强制复用、满 8 轮原地 `/compact`，临时复审用 `ephemeral: true` 并在 `finally` 保证清理。
 
@@ -84,17 +84,10 @@ git clone https://github.com/ZenTrade/doubao-workers ~/.gemini/config/plugins/do
 项目级 `AGENTS.md` 可能被其它项目规则抢占优先级。把下面这段直接复制粘贴到 `~/.gemini/config/GEMINI.md`（Windows 为 `%USERPROFILE%\.gemini\config\GEMINI.md`），可确保全局层面始终优先走豆包 Worker：
 
 ```markdown
-## 算力路由铁律（doubao-workers 全局强化）
+## 算力路由（doubao-workers 全局指针）
 
-- 动态小文件直读预算：单文件 ≤8KB、单轮 ≤2 文件且累计 ≤16KB 可直接 `read_file`；超限或未知大文件先读 `~/.gemini/antigravity/mcp/doubao-workers_doubao/doubao_start.json`，再用 `call_mcp_tool(ServerName="doubao-workers_doubao", ToolName="doubao_start")` 委派给豆包 Worker；禁止主控用 `read_file` / `cat` / `rg` 倾倒大文件。
-- 仅允许主控直读：MCP 工具 Schema、`SKILL.md` 等技能文档、图片/音视频/PDF 媒体、≤8KB 小文件与亲手撰写的小型 Artifact；本地重负载黑名单（全仓 `rg` / `Select-String -Path` / `grep -r` / `findstr /s`、`Get-Content` / `cat` / `type` 倾倒）一律走 `doubao_start`；`ssh` / `adb` / `curl` 与管道过滤 stdout 的运维命令可直接执行。
-- 1 行命令即可完成的已有 CLI/部署脚本（输出 ≤24KB）可由主控直接执行；一旦输出需要大量阅读提取，必须把 `output.txt` 等路径交给 `doubao_start` 做语义解析。
-- 重型测试（`pytest` / `npm test` 等）与跨文件改写一律委派 `doubao_start(mode="write")`；只读调研传 `mode="read-only"`。
-- 模型锁定 DeepSeek V4.1 Flash 系列（自动解析最新有效版本），禁止切换到其他模型；Plan 与 Execute 双阶段同步遵守：Plan 阶段用 `doubao_start(mode="read-only")` 摸底，`<plan>` 中必须把源码读取、跨文件修改与跑测试显式写为 `doubao_start` 委派步骤。
-- 派重单可预生成随机 `job_id`，同轮并行调用 `doubao_start(job_id)` 与后台 `wait-job.mjs <job_id>`（`WaitMsBeforeAsync=500`）；调用后必须立刻后台挂载 `wait_command` 并结束本轮等待唤醒；严禁轮询 `doubao_check`。预计 <45s 的极短只读快查可用 `doubao_run(wait_seconds=45)`。
-- 默认 `checkpoint_s=0` 静默完工，仅终态唤醒；需要阶段简报时显式传 `--checkpoint-s N`。方向健康就静默重挂；发现偏航用 `doubao_steer(job_id, guidance)` 同会话纠偏。
-- 同一 `cwd` 默认真正复用同一豆包会话（忽略 ad-hoc `topic`）；豆包只返回精简结论（常规修改 ≤1,200 字 / 只读调研 ≤1,400 字），服务端以 8,000 字为唯一安全上限。
-- 完工后按 Principal PM 标准验收：核查 `[Loop N · 验证结果]`、`git_diff_stat` 与关键产物；主控汇报尽量 ≤15 行，只说执行结果与下一步；影响交付且可自行拍板的 Open Questions 直接决策并在同一会话追加派发闭环。
+- 插件已启用时严格遵守插件内 `rules/AGENTS.md` 的动态预算网关（轻量脚本 ≤24KB 与小文件 ≤8KB/≤2 文件直做，重负载、多文件修改与测试套件委派 `doubao_start`，按复杂度传 `max_tool_calls`：小任务 50 / 常规 80 / 大重构 150）。
+- 派重单可预生成随机 `job_id` 同轮并行挂载 `wait-job.mjs <job_id>`（或 `<45s` 快查用 `doubao_run(wait_seconds=45)`）；无关话题建议新开对话或 `/compact`。
 ```
 
 ---
@@ -140,7 +133,7 @@ node tests/unit-2.0.mjs
 | `DOUBAO_WAIT_CONTENT_CHARS` | `0` | `wait-job` 正文预览上限（`0` 不二次截断，由服务端 8,000 字统一兜底） |
 | `DOUBAO_MAX_CONCURRENT_JOBS` | `2` | 跨会话全局并发槽位上限 |
 | `DOUBAO_SYNC_WAIT_S` | `90` | `doubao_run` 同步等待上限（秒） |
-| `DOUBAO_MAX_TOOL_CALLS` | `80` | 单轮工具调用硬熔断上限（`0` 关闭） |
+| `DOUBAO_MAX_TOOL_CALLS` | `80` | 单轮工具调用硬熔断上限（`0` 关闭）；建议按复杂度传参（小任务 `50` / 常规 `80` / 7+ 文件大重构 `150`） |
 | `DOUBAO_MAX_CONSECUTIVE_ERRORS` | `5` | 连续工具报错硬熔断上限（`0` 关闭） |
 | `DOUBAO_EXE` | 自动探测 | 手动指定豆包 CLI 可执行文件路径 |
 | `DOUBAO_SKILLS_ROOT` | `~/.gemini/config/skills` | `inject_skills` 读取的本地技能根目录 |

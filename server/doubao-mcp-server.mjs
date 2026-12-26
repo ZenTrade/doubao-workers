@@ -2629,7 +2629,7 @@ const COMMON_RUN_PROPS = {
   },
   max_tool_calls: {
     type: "number",
-    description: `单轮工具调用硬熔断上限，默认 ${DEFAULT_MAX_TOOL_CALLS}（传 0 关闭）。`,
+    description: `单轮工具调用硬熔断上限，默认 ${DEFAULT_MAX_TOOL_CALLS}（传 0 关闭）。按复杂度按需传递：定向快查/小改（1–3 文件）传 50；常规开发/调研（3–6 文件）用默认 80；大型跨文件重构/脱敏迁移（7+ 文件 + 多套测试）传 150。`,
   },
   max_consecutive_errors: {
     type: "number",

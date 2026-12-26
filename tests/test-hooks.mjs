@@ -107,51 +107,22 @@ try {
     assert.equal(mcpCfg.mcpServers.doubao.env.DOUBAO_WORKER_MODEL, "person-deepseek-v4-1-flash-261017");
   });
 
-  test("PreInvocation injects only at invocationNum=0 with strict protojson shape", () => {
+  test("PreInvocation skips num=0 rule bloat & returns {} without pending wait marker", () => {
     const res0 = runGuard({
       hookEventName: "PreInvocation",
       invocationNum: 0,
       conversationId: "c1",
     });
-    assert.ok(Array.isArray(res0.injectSteps));
-    assert.equal(res0.injectSteps.length, 1);
-    const sysText = res0.injectSteps[0].systemMessage.systemMessage;
-    assert.match(sysText, /doubao_start/);
-    assert.match(sysText, /Plan 与 Execute/);
-    assert.match(sysText, /模型锁定/);
-    assert.match(sysText, /禁止切换其他模型/);
-    assert.match(sysText, /动态小文件直读预算/);
-    assert.match(sysText, /动态锁定 DeepSeek V4\.1 Flash/);
-    assert.match(sysText, /复用同一豆包会话/);
-    assert.match(sysText, /自主推进/);
-    assert.equal(res0.terminationBehavior, "");
+    assert.deepEqual(res0, {}, "invocationNum=0 不应再重复注入常驻路由铁律（已由 rules/AGENTS.md 命中缓存）");
 
-    // 同轮次后台唤醒去重（带 artifactDirectoryPath 时第 2 次 invocationNum=0 返回 {}）
-    const dedupConv = `c-dedup-${Date.now()}`;
-    const firstWake = runGuard({
+    const res0WithArt = runGuard({
       hookEventName: "PreInvocation",
       invocationNum: 0,
-      conversationId: dedupConv,
+      conversationId: `c-nobloat-${Date.now()}`,
       lastUserInput: "修这个 bug",
       artifactDirectoryPath: artDir,
     });
-    assert.equal(firstWake.injectSteps.length, 1);
-    const secondWake = runGuard({
-      hookEventName: "PreInvocation",
-      invocationNum: 0,
-      conversationId: dedupConv,
-      lastUserInput: "修这个 bug",
-      artifactDirectoryPath: artDir,
-    });
-    assert.deepEqual(secondWake, {}, "同轮次后台唤醒不得重复注入 PreInvocation 铁律");
-    const nextTurnWake = runGuard({
-      hookEventName: "PreInvocation",
-      invocationNum: 0,
-      conversationId: dedupConv,
-      lastUserInput: "下一个问题",
-      artifactDirectoryPath: artDir,
-    });
-    assert.equal(nextTurnWake.injectSteps.length, 1, "新用户轮次应重新注入");
+    assert.deepEqual(res0WithArt, {});
 
     const res1 = runGuard({
       hookEventName: "PreInvocation",
