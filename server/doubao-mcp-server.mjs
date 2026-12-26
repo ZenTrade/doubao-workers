@@ -7,8 +7,8 @@
  *  1. 原生 ACP v1 双工引擎（doubao acp serve）：支持实时思考流、工具详情、协议层只读拦截、云端 session/cancel 急停；
  *  2. 跨会话全局 2 并发槽位排队（slot-queue.mjs）：多对话并发超出 2 个自动 FIFO 排队，不报错、排队不扣超时；
  *  3. 去教条化上下文优先提示词（composePrompt）+ Loop Engineering 自验证与每轮改进计划提取；
- *  4. 10 分钟无感检查点（--checkpoint-s 600）+ 宽松版二阶语义看门狗 + doubao_steer 盘中同会话纠偏 + doubao_peek 零等待窥屏；
- *  5. T+0 会话持久化（超时/失败绝不丢 session_id）、满 8 轮 /compact 原地压缩、轮换自动清理旧 [Worker] 会话、ephemeral 崩溃级兜底清理。
+ *  4. 默认关闭中途 check-in（checkpoint_s=0），静默等待直至任务结束后自动唤醒；支持显式开启阶段检查点、doubao_steer 按需纠偏与 doubao_peek 零等待窥屏；
+ *  5. T+0 会话持久化（一项目 cwd 一常驻会话，默认忽略 ad-hoc topic，自动接管历史绑定与精确路径大小写；超时/失败绝不丢 session_id）、满 8 轮 /compact 原地压缩、轮换自动清理旧 [Worker] 会话、ephemeral 崩溃级兜底清理。
  */
 
 import { execFile, spawn } from "node:child_process";
@@ -25,15 +25,18 @@ import {
   writeFileSync,
 } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { basename, delimiter, dirname, isAbsolute, join, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 
 import {
   createAcpClient,
   extractLoopSummaries,
+  isMissingSessionMessage,
   killProcessTree,
   launchSpec,
+  resolveAcpSessionIdFromCliStore,
+  resolveConversationIdFromCliStore,
 } from "./acp-client.mjs";
 import {
   createSlotManager,
@@ -50,8 +53,12 @@ const PLUGIN_ROOT = resolve(__dirname, "..");
 const SERVER_INFO = { name: "doubao-workers", version: "2.0.0" };
 const SUPPORTED_PROTOCOL_VERSIONS = ["2025-03-26", "2024-11-05"];
 
-const DEFAULT_MODEL =
-  process.env.DOUBAO_WORKER_MODEL || "person-deepseek-v4-1-flash-261017";
+// 模型策略：动态锁定 DeepSeek V4.1 Flash 系列（自动解析最新有效版本 ID，拒绝非该系列模型）
+const FALLBACK_MODEL = "person-deepseek-v4-1-flash-261017";
+const ALLOWED_MODEL_ID_RE = /^person-deepseek-v4[-_. ]?1[-_. ]?flash(?:[-_.].*)?$/i;
+const ALLOWED_MODEL_NAME_RE = /^DeepSeek\s+V4\.1\s+Flash\b/i;
+const MODEL_CACHE_TTL_MS = 10 * 60 * 1000;
+const ALLOWED_MODEL_FAMILY = "DeepSeek V4.1 Flash";
 const DEFAULT_EFFORT = process.env.DOUBAO_WORKER_EFFORT || "high";
 const VALID_EFFORTS = new Set(["low", "medium", "high", "xhigh", "max"]);
 const VALID_MODES = new Set(["write", "read-only"]);
@@ -69,7 +76,7 @@ const DEFAULT_TIMEOUT_S = Math.max(10, envNumber("DOUBAO_WORKER_TIMEOUT_S", 3600
 const MAX_TIMEOUT_S = 7200;
 const DEFAULT_IDLE_TIMEOUT_S = Math.max(0, envNumber("DOUBAO_WORKER_IDLE_TIMEOUT_S", 600));
 const IDLE_CHECK_INTERVAL_MS = Math.max(50, envNumber("DOUBAO_IDLE_CHECK_MS", 15000));
-const DEFAULT_CHECKPOINT_S = Math.max(0, envNumber("DOUBAO_CHECKPOINT_S", 600));
+const DEFAULT_CHECKPOINT_S = Math.max(0, envNumber("DOUBAO_CHECKPOINT_S", 0));
 
 const DEFAULT_MAX_TOOL_CALLS = Math.max(0, envNumber("DOUBAO_MAX_TOOL_CALLS", 80));
 const DEFAULT_MAX_CONSECUTIVE_ERRORS = Math.max(0, envNumber("DOUBAO_MAX_CONSECUTIVE_ERRORS", 5));
@@ -92,7 +99,7 @@ const HEAD_CHARS = 5500;
 const TAIL_CHARS = 1800;
 
 const ORCHESTRATOR_GUARD =
-  "【Principal PM 验收与追单】请对照任务原始意图核查最后一轮 [Loop N · 验证结果]、git_diff_stat 与关键产物。若豆包提出了影响交付的 Open Questions、缺口或未验证分支且主控可拍板决定，请立即以 PM 身份拍板并在同一会话追加派发 doubao_start 闭环解决，不要直接甩给用户；仅当真正涉及用户个人偏好取舍或 L3 高危审批时，整理完备事实与推荐项再请示用户。";
+  "【主控验收与汇报规则】本轮为纯执行结果交付，严禁把 DeepSeek 的冗长输出或大段原始 curl/HTTP 响应头/测试日志贴给用户。向用户汇报时只说两件事（总长度尽量 ≤15 行，除非用户明确要求看原文）：(1) 执行结果是什么（简短结论、关键变更/版本号，线上验证用 1 行摘要概括即可）；(2) 下一步需要用户做什么。若下一步你已有明确决策且不涉及高敏/Tier-L3 审批或个人偏好选择，直接自主推进执行（含同会话追单或进入下一步），不要停下来等用户说“继续/可以”。严禁由 worker 直接 git push 或生产发布。";
 
 /** @type {Map<string, any>} */
 const jobs = new Map();
@@ -193,6 +200,22 @@ function generateShortJobId() {
   return `j_${randomBytes(5).toString("hex")}`;
 }
 
+const CUSTOM_JOB_ID_RE = /^j_[a-z0-9][a-z0-9_-]{3,31}$/i;
+
+function normalizeCustomJobId(raw) {
+  if (raw === undefined || raw === null || String(raw).trim() === "") return null;
+  const id = String(raw).trim();
+  if (!CUSTOM_JOB_ID_RE.test(id)) {
+    throw new Error(
+      `job_id 格式非法：收到 ${JSON.stringify(raw)}。须匹配 j_<4-32位字母数字/_/- >（如 j_a1b2c3d4）。`
+    );
+  }
+  if (jobs.has(id) || existsSync(jobStatePath(id))) {
+    throw new Error(`job_id=${id} 已被占用，请更换随机后缀或不传由服务端自动生成。`);
+  }
+  return id;
+}
+
 function idleMs(job) {
   return Math.max(0, Date.now() - job.lastOutputAt);
 }
@@ -256,7 +279,7 @@ function writeJobState(job, { force = false } = {}) {
 }
 
 function waitCommandFor(jobId, checkpointS = DEFAULT_CHECKPOINT_S) {
-  const ckArg = checkpointS !== 600 ? ` --checkpoint-s ${checkpointS}` : "";
+  const ckArg = checkpointS > 0 ? ` --checkpoint-s ${checkpointS}` : "";
   return `node "${join(__dirname, "wait-job.mjs")}" ${jobId}${ckArg}`;
 }
 
@@ -268,30 +291,17 @@ function resolveDoubaoExe() {
   const candidates = [];
   if (process.env.DOUBAO_EXE) candidates.push(process.env.DOUBAO_EXE);
 
-  // Windows: %LOCALAPPDATA%\doubao_cli\app\current\doubao.exe
   const localAppData =
     process.env.LOCALAPPDATA ||
     (process.env.USERPROFILE ? join(process.env.USERPROFILE, "AppData", "Local") : "");
   if (localAppData) {
     candidates.push(join(localAppData, "doubao_cli", "app", "current", "doubao.exe"));
   }
-
-  // macOS / Linux 常见安装路径
   const home = homedir();
   if (home) {
     candidates.push(join(home, ".local", "bin", "doubao"));
   }
   candidates.push("/usr/local/bin/doubao", "/opt/homebrew/bin/doubao");
-
-  // 遍历 PATH 查找 doubao 可执行文件
-  const pathDirs = String(process.env.PATH || "")
-    .split(delimiter)
-    .map((d) => d.trim().replace(/^"(.*)"$/, "$1"))
-    .filter(Boolean);
-  const exeNames = process.platform === "win32" ? ["doubao.exe", "doubao.cmd", "doubao"] : ["doubao"];
-  for (const dir of pathDirs) {
-    for (const name of exeNames) candidates.push(join(dir, name));
-  }
 
   for (const candidate of candidates) {
     if (candidate && existsSync(candidate)) return candidate;
@@ -372,6 +382,97 @@ function parseLastJson(raw) {
     }
   }
   return null;
+}
+
+/* ------------------------------------------------------------------ */
+/* 模型动态锁定（DeepSeek V4.1 Flash 系列）                             */
+/* ------------------------------------------------------------------ */
+
+export function isAllowedDeepSeekFlash(modelOrId) {
+  if (typeof modelOrId === "string") {
+    return ALLOWED_MODEL_ID_RE.test(modelOrId.trim());
+  }
+  if (modelOrId && typeof modelOrId === "object") {
+    const id = String(modelOrId.id || "").trim();
+    const name = String(modelOrId.name || "").trim();
+    return (
+      (id ? ALLOWED_MODEL_ID_RE.test(id) : false) ||
+      (name ? ALLOWED_MODEL_NAME_RE.test(name) : false)
+    );
+  }
+  return false;
+}
+
+let cachedResolvedModel = null; // { modelId, modelName, liveIds, fetchedAt }
+
+export function invalidateModelCache() {
+  cachedResolvedModel = null;
+}
+
+function pickAllowedDeepSeekFlash(models) {
+  if (!Array.isArray(models)) return null;
+  const matched = models.filter((m) => m && typeof m === "object" && isAllowedDeepSeekFlash(m));
+  if (!matched.length) return null;
+  const picked = matched.find((m) => m.is_default === true) || matched[0];
+  const modelId = String(picked.id || "").trim();
+  if (!modelId) return null;
+  const liveIds = [...new Set(matched.map((m) => String(m.id || "").trim()).filter(Boolean))];
+  return {
+    modelId,
+    modelName: String(picked.name || ALLOWED_MODEL_FAMILY),
+    liveIds,
+  };
+}
+
+function fallbackResolvedModel(reason) {
+  const envModel = String(process.env.DOUBAO_WORKER_MODEL || "").trim();
+  const modelId = envModel && ALLOWED_MODEL_ID_RE.test(envModel) ? envModel : FALLBACK_MODEL;
+  if (reason) {
+    logErr(`DeepSeek V4.1 Flash 在线模型解析失败（${reason}），回退使用 ${modelId}`);
+  }
+  return { modelId, modelName: ALLOWED_MODEL_FAMILY, source: "fallback", liveIds: [] };
+}
+
+export async function resolveLockedModel({ forceRefresh = false } = {}) {
+  if (forceRefresh) invalidateModelCache();
+  if (cachedResolvedModel && Date.now() - cachedResolvedModel.fetchedAt < MODEL_CACHE_TTL_MS) {
+    const { fetchedAt, ...cached } = cachedResolvedModel;
+    return { ...cached, source: "cache" };
+  }
+  try {
+    const exe = resolveDoubaoExe();
+    const out = await execCapture(exe, ["model", "list", "--json"], { timeoutMs: 5000 });
+    if (out.failed) {
+      const reason =
+        String(out.stderr || "").replace(/\s+/g, " ").trim().slice(0, 160) || "exit != 0";
+      return fallbackResolvedModel(`model list 执行失败：${reason}`);
+    }
+    const parsed = parseLastJson(out.stdout);
+    const picked = pickAllowedDeepSeekFlash(parsed?.result?.models);
+    if (!picked) {
+      return fallbackResolvedModel("在线清单中没有 DeepSeek V4.1 Flash 条目");
+    }
+    cachedResolvedModel = { ...picked, fetchedAt: Date.now() };
+    return { ...picked, source: "live" };
+  } catch (err) {
+    return fallbackResolvedModel(
+      String(err?.message || err).replace(/\s+/g, " ").slice(0, 160)
+    );
+  }
+}
+
+const MODEL_ERROR_RE =
+  /(?:unknown|invalid|unsupported|unavailable|not[\s_-]*found)\s+model|model[^\n]{0,60}(?:not\s*found|not\s*support|unsupported|unavailable|invalid|rejected|disabled|不存在|无效|不支持|不可用|已禁用)|(?:未知|无效|不支持|不存在|不可用)[^\n]{0,20}模型/i;
+
+function maybeInvalidateModelCacheOnError(text) {
+  if (!text) return;
+  if (!MODEL_ERROR_RE.test(String(text))) return;
+  if (cachedResolvedModel) {
+    invalidateModelCache();
+    logErr(
+      "检测到 ACP 运行期模型相关报错，已清除 DeepSeek V4.1 Flash 模型缓存，下次派单将重新拉取在线模型列表"
+    );
+  }
 }
 
 /* ------------------------------------------------------------------ */
@@ -469,6 +570,15 @@ export function composePrompt(
   guidanceLines.push(
     "- 若有影响交付但需要进一步决策/取舍的问题或渠道缺口，请在结尾「待确认问题 / Open Questions」中坦诚列出。"
   );
+  if (mode === "read-only") {
+    guidanceLines.push(
+      "- 输出精简契约（默认 ≤1400 字，除非上方任务明确要求全量清单/长报告）：按主控问题逐项给「结论 + 证据锚点（文件:行号/关键数字）」，配合简洁 [Loop N] 与必要时的 Open Questions；不要写排查过程独白，不要复述背景或粘贴大段原文/日志。"
+    );
+  } else {
+    guidanceLines.push(
+      "- 输出精简契约（目标 ≤1200 字，便于主控一次完整读取）：只返回 4 项高密度信息——① 改动清单（文件:行号 + 一句话改动，不要贴源码全文或大段 diff）、② [Loop N · 验证结果]（命令 + 通过数/关键断言，不要贴全量成功日志）、③ [Loop N · 改进计划]（一句话声明是否收敛）、④ 必要时的 Open Questions（无则省略）；不要写“先看文件/接下来修改”等过程独白或复述背景。"
+    );
+  }
 
   const parts = [String(prompt || "").trim()];
   if (skillSections.length) parts.push(skillSections.join("\n\n"));
@@ -490,11 +600,17 @@ const SESSION_NAME_MAX = 20;
 const WORKER_NAME_PREFIX = "[Worker] ";
 
 export function normalizeCwdKey(cwd) {
-  return process.platform === "win32" ? String(cwd).toLowerCase() : String(cwd);
+  const resolved = resolve(String(cwd || "")).replace(
+    /([\\/])+$/,
+    (m, _g, off, str) =>
+      off === 0 || (process.platform === "win32" && off === 2 && str[1] === ":") ? m[0] : ""
+  );
+  return process.platform === "win32" ? resolved.toLowerCase() : resolved;
 }
 
-export function makeSessionKey(cwd, topic) {
+export function makeSessionKey(cwd, topic, { isolateSession = false } = {}) {
   const base = normalizeCwdKey(cwd);
+  if (isolateSession !== true) return base;
   const t = typeof topic === "string" ? topic.trim().toLowerCase() : "";
   return t ? `${base}::${t}` : base;
 }
@@ -533,6 +649,61 @@ function getSessionBinding(sessionKey) {
   return null;
 }
 
+function isUsableBinding(entry) {
+  return Boolean(
+    entry &&
+      typeof entry === "object" &&
+      ((typeof entry.session_id === "string" && entry.session_id) ||
+        (typeof entry.acp_session_id === "string" && entry.acp_session_id))
+  );
+}
+
+function findLatestSessionBindingForCwd(cwd) {
+  const store = readSessionStore();
+  const base = normalizeCwdKey(cwd);
+  if (isUsableBinding(store[base])) {
+    return { key: base, entry: store[base], adopted: false };
+  }
+
+  let best = null;
+  for (const [key, entry] of Object.entries(store)) {
+    if (!isUsableBinding(entry)) continue;
+    const keyMatches = key === base || key.startsWith(`${base}::`);
+    const cwdMatches = entry.cwd ? normalizeCwdKey(entry.cwd) === base : false;
+    if (!keyMatches && !cwdMatches) continue;
+    // 不接管缺失 acp_session_id 且无法从 CLI db_storage.json 恢复的历史 cwd::* 绑定
+    const resolvedAcp =
+      entry.acp_session_id ||
+      (entry.session_id ? resolveAcpSessionIdFromCliStore(entry.session_id) : null);
+    if (!resolvedAcp) continue;
+    const ts = Date.parse(entry.updated_at || "") || 0;
+    const hasAcp = Boolean(entry.acp_session_id);
+    if (
+      !best ||
+      ts > best.ts ||
+      (ts === best.ts && hasAcp && !best.hasAcp)
+    ) {
+      best = { key, entry, adopted: true, ts, hasAcp };
+    }
+  }
+  return best ? { key: best.key, entry: best.entry, adopted: best.adopted } : null;
+}
+
+function findSessionBindingBySessionId(sessionId) {
+  const sid = String(sessionId || "").trim();
+  if (!sid) return null;
+  const store = readSessionStore();
+  for (const [key, entry] of Object.entries(store)) {
+    if (!entry || typeof entry !== "object") continue;
+    const sidMatch = String(entry.session_id || "") === sid;
+    const acpMatch =
+      String(entry.acp_session_id || "").toLowerCase() === sid.toLowerCase() &&
+      /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(sid);
+    if (sidMatch || acpMatch) return { key, entry };
+  }
+  return null;
+}
+
 function bindSession(
   sessionKey,
   {
@@ -544,6 +715,7 @@ function bindSession(
     createdByPlugin = true,
     incrementTurn = false,
     resetTurns = false,
+    seedTurns = 0,
     injectedSkills = [],
   } = {}
 ) {
@@ -555,7 +727,7 @@ function bindSession(
     ((sessionId && prev.session_id === sessionId) ||
       (acpSessionId && prev.acp_session_id === acpSessionId));
 
-  let turns = sameSession ? Number(prev.turns) || 0 : 0;
+  let turns = sameSession ? Number(prev.turns) || 0 : Number(seedTurns) || 0;
   if (resetTurns) turns = 1;
   else if (incrementTurn) turns += 1;
 
@@ -598,26 +770,44 @@ function clearSessionBinding(sessionKey, sessionId) {
 
 /**
  * 决定本次任务使用哪个会话：
- *  - 优先复用 sessions.json 中同 cwd::topic 的常驻会话；
+ *  - 默认严格按规范化 cwd 复用唯一常驻会话（忽略 ad-hoc topic，除非显式传 isolate_session: true）；
+ *  - 若 bare cwd 无绑定但存在历史 cwd::* 绑定，自动接管最新绑定并提升到 bare cwd；
  *  - 若已有会话 turns < 8 但误传 new_session: true 且无 reset_reason，强制复用防止会话爆炸；
  *  - 满 8 轮且未主动重置时，复用同一会话并自动在 ACP 内发 /compact 压缩历史。
  */
 export function resolveSessionPlan(cwd, args = {}) {
-  const sessionKey = makeSessionKey(cwd, args.topic);
+  const isolateSession = args.isolate_session === true;
+  const sessionKey = makeSessionKey(cwd, args.topic, { isolateSession });
+  const topicIgnored =
+    !isolateSession && Boolean(typeof args.topic === "string" && args.topic.trim());
   const explicit = typeof args.session_id === "string" && args.session_id.trim();
   if (explicit) {
+    const found = findSessionBindingBySessionId(explicit);
+    const bound = found?.entry || null;
+    const looksLikeAcpUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(
+      explicit
+    );
+    const resolvedConvId = bound?.session_id || (looksLikeAcpUuid ? null : explicit);
+    const resolvedAcpId =
+      bound?.acp_session_id ||
+      (looksLikeAcpUuid ? explicit : null) ||
+      resolveAcpSessionIdFromCliStore(resolvedConvId || explicit) ||
+      null;
     return {
       sessionKey,
-      sessionId: explicit,
-      acpSessionId: null,
+      sessionId: resolvedConvId || explicit,
+      acpSessionId: resolvedAcpId,
       reused: true,
       ephemeral: false,
       source: "explicit",
       creates: false,
       reuseEnforced: false,
-      turns: null,
-      injectedSkills: [],
+      turns: bound ? Number(bound.turns) || 0 : null,
+      injectedSkills: Array.isArray(bound?.injected_skills) ? bound.injected_skills : [],
       replacedEntry: null,
+      boundCwd: bound?.cwd || null,
+      adoptedFromKey: null,
+      topicIgnored: false,
     };
   }
 
@@ -634,10 +824,28 @@ export function resolveSessionPlan(cwd, args = {}) {
       turns: null,
       injectedSkills: [],
       replacedEntry: null,
+      boundCwd: null,
+      adoptedFromKey: null,
+      topicIgnored: false,
     };
   }
 
-  const bound = getSessionBinding(sessionKey);
+  let bound = null;
+  let adoptedFromKey = null;
+  if (isolateSession) {
+    bound = getSessionBinding(sessionKey);
+  } else {
+    const found = findLatestSessionBindingForCwd(cwd);
+    bound = found?.entry || null;
+    adoptedFromKey = found?.adopted ? found.key : null;
+  }
+  const boundSource = adoptedFromKey ? "store-adopted" : "store";
+  const resolvedBoundAcpId = bound
+    ? bound.acp_session_id ||
+      (bound.session_id ? resolveAcpSessionIdFromCliStore(bound.session_id) : null) ||
+      null
+    : null;
+
   if (args.new_session === true) {
     const turns = Number(bound?.turns) || 0;
     const resetReason = typeof args.reset_reason === "string" ? args.reset_reason.trim() : "";
@@ -645,15 +853,18 @@ export function resolveSessionPlan(cwd, args = {}) {
       return {
         sessionKey,
         sessionId: bound.session_id || null,
-        acpSessionId: bound.acp_session_id || null,
+        acpSessionId: resolvedBoundAcpId,
         reused: true,
         ephemeral: false,
-        source: "store",
+        source: boundSource,
         creates: false,
         reuseEnforced: true,
         turns,
         injectedSkills: Array.isArray(bound.injected_skills) ? bound.injected_skills : [],
         replacedEntry: null,
+        boundCwd: bound.cwd || null,
+        adoptedFromKey,
+        topicIgnored,
       };
     }
     return {
@@ -668,6 +879,9 @@ export function resolveSessionPlan(cwd, args = {}) {
       turns: 0,
       injectedSkills: [],
       replacedEntry: bound || null,
+      boundCwd: null,
+      adoptedFromKey,
+      topicIgnored,
     };
   }
 
@@ -675,15 +889,18 @@ export function resolveSessionPlan(cwd, args = {}) {
     return {
       sessionKey,
       sessionId: bound.session_id || null,
-      acpSessionId: bound.acp_session_id || null,
+      acpSessionId: resolvedBoundAcpId,
       reused: true,
       ephemeral: false,
-      source: "store",
+      source: boundSource,
       creates: false,
       reuseEnforced: false,
       turns: Number(bound.turns) || 0,
       injectedSkills: Array.isArray(bound.injected_skills) ? bound.injected_skills : [],
       replacedEntry: null,
+      boundCwd: bound.cwd || null,
+      adoptedFromKey,
+      topicIgnored,
     };
   }
 
@@ -699,6 +916,9 @@ export function resolveSessionPlan(cwd, args = {}) {
     turns: 0,
     injectedSkills: [],
     replacedEntry: null,
+    boundCwd: null,
+    adoptedFromKey: null,
+    topicIgnored,
   };
 }
 
@@ -729,11 +949,18 @@ function writePendingEphemeral(list) {
   }
 }
 
-function registerPendingEphemeralDelete(sessionId, cwd) {
+function registerPendingEphemeralDelete(sessionId, cwd, meta = {}) {
   if (!sessionId || !/^[1-9]\d{10,}$/.test(String(sessionId))) return;
   const list = readPendingEphemeral();
   if (list.some((x) => x.session_id === sessionId)) return;
-  list.push({ session_id: sessionId, cwd: cwd || "", added_at: new Date().toISOString() });
+  const record = {
+    session_id: sessionId,
+    cwd: cwd || "",
+    added_at: new Date().toISOString(),
+  };
+  if (meta.source) record.source = meta.source;
+  if (meta.title) record.title = meta.title;
+  list.push(record);
   writePendingEphemeral(list);
 }
 
@@ -742,6 +969,14 @@ function unregisterPendingEphemeralDelete(sessionId) {
   const list = readPendingEphemeral();
   const next = list.filter((x) => x.session_id !== sessionId);
   if (next.length !== list.length) writePendingEphemeral(next);
+}
+
+const OWNED_SESSION_SOURCES = new Set(["acp-stderr", "cli-store", "trajectory", "list-fallback", "rotation"]);
+
+function isPendingEntryOwned(item) {
+  if (!item || typeof item !== "object") return false;
+  if (item.title && String(item.title).startsWith(WORKER_NAME_PREFIX.trim())) return true;
+  return OWNED_SESSION_SOURCES.has(String(item.source || ""));
 }
 
 async function sweepPendingEphemeralDeletes() {
@@ -757,15 +992,41 @@ async function sweepPendingEphemeralDeletes() {
   for (const item of list) {
     const sid = item?.session_id;
     if (!sid || !/^[1-9]\d{10,}$/.test(String(sid))) continue;
-    const out = await execCapture(exe, ["delete", sid, "--yes"], {
-      cwd: item.cwd && existsSync(item.cwd) ? item.cwd : undefined,
-      timeoutMs: 30000,
-    });
-    if (out.failed && !/not found|不存在|712017/i.test(`${out.stderr}\n${out.stdout}`)) {
-      remaining.push(item);
+    if (!isPendingEntryOwned(item)) {
+      // 旧版账本没有归属证明：绝不批量删除用户可见历史，直接丢弃该条目
+      logErr(`跳过缺少归属证明的待删会话 ${sid}（title=${item?.title || "?"}），不执行删除`);
+      continue;
+    }
+    const res = await deleteConversationById(exe, sid, item.cwd);
+    if (!res.ok) {
+      remaining.push({
+        ...item,
+        attempts: (Number(item.attempts) || 0) + 1,
+        last_error: String(res.error || "").slice(0, 200),
+      });
     }
   }
   writePendingEphemeral(remaining);
+}
+
+async function deleteConversationById(exe, sessionId, cwd, { attempts = 2 } = {}) {
+  let lastError = "";
+  for (let attempt = 1; attempt <= attempts; attempt += 1) {
+    try {
+      const out = await execCapture(exe, ["delete", String(sessionId), "--yes"], {
+        cwd: cwd && existsSync(cwd) ? cwd : undefined,
+        timeoutMs: 45000,
+      });
+      if (!out.failed) return { ok: true };
+      const text = `${out.stderr}\n${out.stdout}`;
+      if (/not found|not_found|不存在|712017|已删除/i.test(text)) return { ok: true, missing: true };
+      lastError = text.trim().slice(0, 200);
+    } catch (err) {
+      lastError = String(err?.message || err);
+    }
+    if (attempt < attempts) await new Promise((r) => setTimeout(r, 800));
+  }
+  return { ok: false, error: lastError };
 }
 
 function buildWorkerTitle(cwd, topic) {
@@ -793,18 +1054,19 @@ async function renameWorkerSession(sessionId, cwd, topic = null) {
 }
 
 /**
- * 临时会话删除白名单：只删「本次 job 新建的 ephemeral 会话」。
+ * 临时会话删除白名单：只删「本次 job 新建、且归属可证明的 ephemeral 会话」。
+ * 必须满足：17 位数字会话 ID、命中本 job 新建会话、来源为 ACP/本地映射/轨迹/已核验标题（list-fallback），
+ * 或已成功改名为 [Worker] 前缀 —— 防止误删同目录下的用户主会话。
  */
 export function isSessionSafeToDelete(job, sessionId) {
   const jobEffectiveId = job?.sessionId || job?.discoveredSessionId || job?.trajectorySessionId || null;
-  return Boolean(
-    job &&
-      job.sessionEphemeral === true &&
-      job.sessionCreated === true &&
-      typeof sessionId === "string" &&
-      sessionId &&
-      sessionId === jobEffectiveId
-  );
+  if (!job || job.sessionEphemeral !== true || job.sessionCreated !== true) return false;
+  if (typeof sessionId !== "string" || !/^[1-9]\d{10,}$/.test(sessionId)) return false;
+  if (sessionId !== jobEffectiveId) return false;
+  const sourceOk = OWNED_SESSION_SOURCES.has(String(job.sessionIdSource || ""));
+  const titleOk =
+    typeof job.workerTitle === "string" && job.workerTitle.startsWith(WORKER_NAME_PREFIX.trim());
+  return Boolean(sourceOk || titleOk);
 }
 
 /**
@@ -827,15 +1089,16 @@ async function deleteWorkerSession(job, sessionId) {
     return false;
   }
   try {
-    const out = await execCapture(resolveDoubaoExe(), ["delete", sessionId, "--yes"], {
-      cwd: job.cwd,
-      timeoutMs: 45000,
-    });
-    if (!out.failed || /not found|不存在|712017/i.test(`${out.stderr}\n${out.stdout}`)) {
+    const res = await deleteConversationById(resolveDoubaoExe(), sessionId, job.cwd);
+    if (res.ok) {
       unregisterPendingEphemeralDelete(sessionId);
       return true;
     }
-    logErr(`临时会话删除失败（${sessionId}）：${(out.stderr || out.stdout).trim().slice(0, 200)}`);
+    logErr(`临时会话删除失败（${sessionId}）：${res.error || "unknown"}`);
+    registerPendingEphemeralDelete(sessionId, job.cwd, {
+      source: job.sessionIdSource || "unknown",
+      title: job.workerTitle || "",
+    });
     return false;
   } catch (err) {
     logErr(`临时会话删除异常（${sessionId}）：${err.message}`);
@@ -846,11 +1109,11 @@ async function deleteWorkerSession(job, sessionId) {
 async function deleteRotatedSession(entry, cwd) {
   if (!isRotatedSessionSafeToDelete(entry)) return false;
   try {
-    const out = await execCapture(resolveDoubaoExe(), ["delete", entry.session_id, "--yes"], {
-      cwd,
-      timeoutMs: 45000,
-    });
-    return !out.failed;
+    const res = await deleteConversationById(resolveDoubaoExe(), entry.session_id, cwd);
+    if (res.ok) return true;
+    logErr(`轮换旧会话删除失败（${entry.session_id}）：${res.error || "unknown"}`);
+    registerPendingEphemeralDelete(entry.session_id, cwd, { source: "rotation", title: entry.title });
+    return false;
   } catch {
     return false;
   }
@@ -878,6 +1141,8 @@ async function discoverConversationIdFromList(cwd, startedAtMs, claimedIds = new
       if (!/^[1-9]\d{10,}$/.test(sid)) return false;
       if (claimedIds.has(sid)) return false;
       if (s?.cwd && normalizeCwdKey(s.cwd) !== targetCwd) return false;
+      // 只接管已明确标记为 [Worker] 的插件会话，绝不误抓同目录用户主会话
+      if (!String(s?.title || "").startsWith(WORKER_NAME_PREFIX.trim())) return false;
       const ts = s?.updated_at ? Date.parse(s.updated_at) : s?.created_at ? Date.parse(s.created_at) : NaN;
       if (Number.isFinite(ts) && ts < startedAtMs - 15000) return false;
       return true;
@@ -902,9 +1167,7 @@ function isMissingSessionFailure(payload) {
   ]
     .filter(Boolean)
     .join("\n");
-  return /712017\d{3}|pull_singe_chain_uplink_body|get_conv_info_uplink_body|违反约束条件|session.*not.*found/i.test(
-    text
-  );
+  return isMissingSessionMessage(text);
 }
 
 /* ------------------------------------------------------------------ */
@@ -933,6 +1196,9 @@ function deriveErrorHint(job) {
   }
   if (/ENOENT|找不到豆包/i.test(detail)) {
     return "找不到豆包 CLI 可执行文件，请检查安装或 DOUBAO_EXE 环境变量。";
+  }
+  if (isMissingSessionMessage(detail)) {
+    return "原云端会话历史已失效（Resource not found / 会话已删除或过期，错误码 712017xxx），ACP 无法 session/load 原上下文；请用 new_session=true 或重新派单，由服务端回退新会话继续。";
   }
   if (job.exitCode !== 0 && job.exitCode !== null) {
     return `豆包 CLI 非零退出（exit_code=${job.exitCode}），详见 stderr_detail。`;
@@ -986,6 +1252,10 @@ async function buildJobPayload(job) {
   };
 
   if (job.sessionReuseEnforced) payload.session_reuse_enforced = true;
+  if (job.sessionResumeFallback) payload.session_resume_fallback = true;
+  if (job.sessionResumeError) payload.session_resume_error = job.sessionResumeError;
+  if (job.sessionResumedFrom) payload.session_resumed_from = job.sessionResumedFrom;
+  if (job.modelNormalizedFrom) payload.model_normalized_from = job.modelNormalizedFrom;
   if (job.sessionCompacted) payload.session_compacted = true;
   if (job.sessionRotated) payload.session_rotated = true;
   if (job.steerSeq > 0) payload.steer_count = job.steerSeq;
@@ -1009,10 +1279,8 @@ async function buildJobPayload(job) {
 
   const truncatedInfo = applyTruncation(job, job.content);
   payload.content = truncatedInfo.content;
-  if (truncatedInfo.truncated) {
-    payload.truncated = true;
-    payload.report_path = truncatedInfo.report_path;
-  }
+  if (truncatedInfo.truncated) payload.truncated = true;
+  if (truncatedInfo.report_path) payload.report_path = truncatedInfo.report_path;
 
   payload.git_status_short = gitAfter ? gitAfter.statusShort : null;
   payload.git_diff_stat = gitAfter ? gitAfter.diffStat : null;
@@ -1110,39 +1378,15 @@ function claimedSessionIds(excludeJobId) {
   return claimed;
 }
 
-function persistSessionT0(job, { incrementTurn = false, newlyInjectedSkills = [] } = {}) {
-  const sid = job.sessionId || job.discoveredSessionId || job.trajectorySessionId || null;
-  if (sid && !job.sessionId) job.sessionId = sid;
-
-  if (job.sessionEphemeral) {
-    if (sid && job.sessionCreated && !job.ephemeralRegistered) {
-      job.ephemeralRegistered = true;
-      registerPendingEphemeralDelete(sid, job.cwd);
-    }
-    return;
-  }
-
-  if (!sid && !job.acpSessionId) return;
-
-  const entry = bindSession(job.sessionKey, {
-    sessionId: sid,
-    acpSessionId: job.acpSessionId,
-    cwd: job.cwd,
-    topic: job.topic,
-    title: job.workerTitle || null,
-    createdByPlugin: true,
-    incrementTurn,
-    resetTurns: Boolean(job.sessionCompacted && incrementTurn),
-    injectedSkills: newlyInjectedSkills,
-  });
-
-  if (entry) job.sessionTurns = entry.turns;
-
-  if (sid && job.sessionCreated && !job.renameAttempted) {
-    job.renameAttempted = true;
-    renameWorkerSession(sid, job.cwd, job.topic).then((title) => {
-      if (title) {
-        job.workerTitle = title;
+function ensureWorkerTitle(job, sid) {
+  if (!sid || !/^[1-9]\d{10,}$/.test(String(sid))) return;
+  if (job.renameAttempted) return;
+  job.renameAttempted = true;
+  renameWorkerSession(sid, job.cwd, job.topic).then((title) => {
+    if (title) {
+      job.workerTitle = title;
+      job.renameSucceeded = true;
+      if (!job.sessionEphemeral) {
         bindSession(job.sessionKey, {
           sessionId: sid,
           acpSessionId: job.acpSessionId,
@@ -1152,8 +1396,56 @@ function persistSessionT0(job, { incrementTurn = false, newlyInjectedSkills = []
           createdByPlugin: true,
         });
       }
-    });
+    }
+  });
+}
+
+function persistSessionT0(job, { incrementTurn = false, newlyInjectedSkills = [] } = {}) {
+  const sid = job.sessionId || job.discoveredSessionId || job.trajectorySessionId || null;
+  if (sid && !job.sessionId) job.sessionId = sid;
+
+  if (job.sessionEphemeral) {
+    if (sid && job.sessionCreated) {
+      ensureWorkerTitle(job, sid);
+      if (!job.ephemeralRegistered) {
+        job.ephemeralRegistered = true;
+        registerPendingEphemeralDelete(sid, job.cwd, {
+          source: job.sessionIdSource || "unknown",
+          title: job.workerTitle || "",
+        });
+      }
+    }
+    return;
   }
+
+  if (!sid && !job.acpSessionId) return;
+
+  const optimisticTitle =
+    job.workerTitle ||
+    (job.sessionCreated ? buildWorkerTitle(job.cwd, job.isolateSession ? job.topic : null) : null);
+  if (job.sessionCreated && !job.workerTitle && optimisticTitle) job.workerTitle = optimisticTitle;
+
+  const entry = bindSession(job.sessionKey, {
+    sessionId: sid,
+    acpSessionId: job.acpSessionId,
+    cwd: job.boundCwd || job.cwd,
+    topic: job.isolateSession ? job.topic : null,
+    title: optimisticTitle,
+    createdByPlugin: true,
+    incrementTurn,
+    resetTurns: Boolean(job.sessionCompacted && incrementTurn),
+    seedTurns: job.adoptedFromKey ? Number(job.sessionTurns) || 0 : 0,
+    injectedSkills: newlyInjectedSkills,
+  });
+
+  if (entry) {
+    job.sessionTurns = entry.turns;
+    if (job.replacedEntry && entry.session_id !== job.replacedEntry.session_id) {
+      job.replacedEntryUnbound = true;
+    }
+  }
+
+  if (sid && job.sessionCreated) ensureWorkerTitle(job, sid);
 }
 
 function pruneJobs() {
@@ -1175,6 +1467,7 @@ function startJob({
   rawPrompt = false,
   injectSkills = [],
   model,
+  modelNormalizedFrom = null,
   effort,
   sessionKey,
   sessionId = null,
@@ -1191,22 +1484,30 @@ function startJob({
   sessionTurns = null,
   existingInjectedSkills = [],
   replacedEntry = null,
+  boundCwd = null,
+  adoptedFromKey = null,
+  isolateSession = false,
   rotationAttempted = false,
+  customJobId = null,
   existingJob = null,
 }) {
   const job = existingJob || {
-    id: generateShortJobId(),
+    id: customJobId || generateShortJobId(),
     status: "queued",
     queuePosition: 0,
     startedAt: Date.now(),
     queuedAtMs: Date.now(),
     cwd,
+    boundCwd: boundCwd || null,
+    adoptedFromKey: adoptedFromKey || null,
+    isolateSession: Boolean(isolateSession),
     topic: topic ? String(topic).trim() : null,
     mode,
     taskProfile,
     rawPrompt,
     injectSkills,
     model,
+    modelNormalizedFrom: modelNormalizedFrom || null,
     effort,
     timeoutS,
     idleTimeoutS,
@@ -1220,14 +1521,24 @@ function startJob({
     sessionSource,
     sessionTurns,
     sessionCreated: !sessionId && !acpSessionId,
+    sessionIdSource: sessionId || acpSessionId ? sessionSource : null,
     existingInjectedSkills,
     replacedEntry,
+    replacedEntryUnbound: false,
+    rotationCleanupDone: false,
     rotationAttempted,
     sessionCompacted: false,
     sessionRotated: false,
+    sessionResumeFallback: false,
+    sessionResumeError: null,
+    sessionResumedFrom: null,
     ephemeralRegistered: false,
     renameAttempted: false,
-    workerTitle: null,
+    renameSucceeded: false,
+    workerTitle:
+      !sessionId && !acpSessionId
+        ? buildWorkerTitle(cwd, isolateSession ? topic : null)
+        : null,
     acp: null,
     childPid: null,
     exitCode: null,
@@ -1236,6 +1547,7 @@ function startJob({
     acpSessionId: acpSessionId || null,
     discoveredSessionId: null,
     trajectorySessionId: sessionId || null,
+    missingSessionMessage: null,
     isError: false,
     timedOut: false,
     stuckTimeout: false,
@@ -1314,7 +1626,7 @@ function startJob({
         return job.resultPayload;
       }
 
-      // 拿到槽位，正式切换为 running 并重置执行计时器（排队时间不扣 10 分钟检查点或总超时）
+      // 拿到槽位，正式切换为 running 并重置执行计时器（排队时间不扣可选检查点或总超时）
       job.status = "running";
       job.queuePosition = 0;
       job.startedAt = Date.now();
@@ -1335,307 +1647,387 @@ function startJob({
         return job.resultPayload;
       }
 
-      const watchdog = createSemanticWatchdog({
-        maxToolCalls,
-        maxConsecutiveErrors,
-        onSoftAlert: (alert) => {
-          job.softAlert = alert;
-          appendActivityEntries(job, [`soft_alert: ${alert.reason}`]);
-          appendStreamEvent(job, { type: "soft_alert", ...alert });
-          writeJobState(job, { force: true });
-        },
-        onHardBreaker: (breaker, snap) => {
-          if (job.loopDetected || job.cancelled) return;
-          job.loopDetected = true;
-          job.loopReason = breaker.reason;
-          job.loopTail = snap.loopTail;
-          appendActivityEntries(job, [`breaker: ${breaker.reason}`]);
-          appendStreamEvent(job, { type: "hard_breaker", ...breaker });
-          writeJobState(job, { force: true });
-          job.acp?.gracefulClose(3500);
-        },
-      });
-
-      const trajWatcher = createTrajectoryWatcher({
-        sessionId: sessionId || null,
-        startedAt: job.startedAt,
-        prompt,
-        maxToolCalls: 0,
-        maxConsecutiveErrors: 0,
-        claimedSessionIds: claimedSessionIds(job.id),
-      });
-
-      const acp = createAcpClient({
-        exe,
-        cwd,
-        mode,
-        model,
-        effort,
-        onConversationId: (cid) => {
-          job.discoveredSessionId = cid;
-          if (!job.sessionId) job.sessionId = cid;
-          trajWatcher.setSessionId(cid);
-          persistSessionT0(job);
-          appendStreamEvent(job, { type: "conversation_bound", session_id: cid });
-          writeJobState(job, { force: true });
-        },
-        onThought: (delta) => {
-          job.lastOutputAt = Date.now();
-          appendThoughtChunk(job, delta);
-          appendStreamEvent(job, { type: "thought", delta });
-          writeJobState(job);
-        },
-        onMessage: (delta, fullText, loops) => {
-          job.lastOutputAt = Date.now();
-          if (Array.isArray(loops) && loops.length) {
-            job.loopSummaries = loops;
-          }
-          appendStreamEvent(job, { type: "message", delta });
-          writeJobState(job);
-        },
-        onPlan: (entries) => {
-          job.lastOutputAt = Date.now();
-          job.planEntries = entries;
-          appendStreamEvent(job, { type: "plan", entries });
-          writeJobState(job);
-        },
-        onToolEvent: (toolRecord, phase) => {
-          job.lastOutputAt = Date.now();
-          const snap = watchdog.recordToolEvent(toolRecord, phase);
-          job.toolCallsCount = snap.toolCallsCount;
-          job.consecutiveToolErrors = snap.consecutiveToolErrors;
-          job.toolsTail = snap.toolsTail;
-          job.filesTouched = snap.filesTouched;
-          job.loopTail = snap.loopTail;
-          if (phase === "start" || phase === "finish") {
-            const line = `${toolRecord.title}[${toolRecord.status}]: ${toolRecord.detail || ""}`.trim();
-            appendActivityEntries(job, [line]);
-            appendStreamEvent(job, {
-              type: "tool",
-              phase,
-              tool: toolRecord.title,
-              status: toolRecord.status,
-              detail: toolRecord.detail,
-            });
-            writeJobState(job, { force: true });
-          } else {
-            writeJobState(job);
-          }
-        },
-        onPermissionDenied: ({ toolCall, reason }) => {
-          job.permissionDeniedCount += 1;
-          appendActivityEntries(job, [`denied: ${toolCall?.title || "tool"} (${reason})`]);
-          appendStreamEvent(job, { type: "permission_denied", tool: toolCall?.title, reason });
-          writeJobState(job);
-        },
-        onStderrLine: (line) => {
-          job.lastOutputAt = Date.now();
-          if (!line.startsWith("[cli-chat]")) {
-            appendActivityEntries(job, [`stderr: ${line}`]);
-          }
-        },
-      });
-
-      job.acp = acp;
-      job.childPid = acp.pid;
-      slotHandle.updateMeta({ acpPid: acp.pid });
-      writeJobState(job, { force: true });
-
-      let totalTimer = null;
-      if (timeoutS > 0) {
-        totalTimer = setTimeout(() => {
-          if (job.status !== "running" || job.cancelled) return;
-          job.timedOut = true;
-          appendActivityEntries(job, [`timeout: 达到 ${timeoutS}s，发送云端 session/cancel`]);
-          writeJobState(job, { force: true });
-          acp.gracefulClose(3500);
-        }, timeoutS * 1000);
-      }
-
-      let idleTimer = null;
-      if (idleTimeoutS > 0) {
-        idleTimer = setInterval(() => {
-          if (job.status !== "running" || job.cancelled) return;
-          if (idleMs(job) < idleTimeoutS * 1000) return;
-          job.stuckTimeout = true;
-          clearInterval(idleTimer);
-          idleTimer = null;
-          appendActivityEntries(job, [`idle_timeout: 连续 ${idleTimeoutS}s 零活动，优雅停机`]);
-          writeJobState(job, { force: true });
-          acp.gracefulClose(3500);
-        }, IDLE_CHECK_INTERVAL_MS);
-      }
-
-      const trajTimer = setInterval(() => {
-        if (job.status !== "running" || job.cancelled) return;
-        try {
-          const res = trajWatcher.poll();
-          if (res?.sessionId) {
-            job.trajectorySessionId = res.sessionId;
-            if (!job.sessionId) {
-              job.sessionId = res.sessionId;
-              persistSessionT0(job);
-            }
-          }
-          if (res?.grew) job.lastOutputAt = Date.now();
-        } catch {
-          /* ignore */
-        }
-      }, TRAJECTORY_POLL_INTERVAL_MS);
-
-      let missingSessionError = false;
-      let turnResult = null;
       let newlyInjectedSkills = [];
 
-      try {
-        await acp.initialize();
-        const opened = await acp.openSession({
-          acpSessionId: acpSessionId || null,
-          conversationId: sessionId || null,
+      while (!job.cancelled) {
+        const watchdog = createSemanticWatchdog({
+          maxToolCalls,
+          maxConsecutiveErrors,
+          onSoftAlert: (alert) => {
+            job.softAlert = alert;
+            appendActivityEntries(job, [`soft_alert: ${alert.reason}`]);
+            appendStreamEvent(job, { type: "soft_alert", ...alert });
+            writeJobState(job, { force: true });
+          },
+          onHardBreaker: (breaker, snap) => {
+            if (job.loopDetected || job.cancelled) return;
+            job.loopDetected = true;
+            job.loopReason = breaker.reason;
+            job.loopTail = snap.loopTail;
+            appendActivityEntries(job, [`breaker: ${breaker.reason}`]);
+            appendStreamEvent(job, { type: "hard_breaker", ...breaker });
+            writeJobState(job, { force: true });
+            job.acp?.gracefulClose(3500);
+          },
         });
-        job.acpSessionId = opened.acpSessionId;
-        if (opened.conversationId && !job.sessionId) {
-          job.sessionId = opened.conversationId;
-        }
 
-        const composed = composePrompt(prompt, {
+        const trajWatcher = createTrajectoryWatcher({
+          sessionId: job.sessionId || null,
+          startedAt: job.startedAt,
+          prompt,
+          maxToolCalls: 0,
+          maxConsecutiveErrors: 0,
+          claimedSessionIds: claimedSessionIds(job.id),
+        });
+
+        const effectiveCwd =
+          job.boundCwd &&
+          normalizeCwdKey(job.boundCwd) === normalizeCwdKey(cwd) &&
+          existsSync(job.boundCwd)
+            ? job.boundCwd
+            : cwd;
+
+        const acp = createAcpClient({
+          exe,
+          cwd: effectiveCwd,
           mode,
-          taskProfile,
-          rawPrompt,
-          injectSkills,
-          alreadyInjectedSkills: existingInjectedSkills,
+          model,
+          effort,
+          onConversationId: (cid) => {
+            job.discoveredSessionId = cid;
+            if (!job.sessionId) {
+              job.sessionId = cid;
+              if (!job.sessionIdSource) job.sessionIdSource = "acp-stderr";
+            }
+            trajWatcher.setSessionId(cid);
+            persistSessionT0(job);
+            appendStreamEvent(job, { type: "conversation_bound", session_id: cid });
+            writeJobState(job, { force: true });
+          },
+          onThought: (delta) => {
+            job.lastOutputAt = Date.now();
+            appendThoughtChunk(job, delta);
+            appendStreamEvent(job, { type: "thought", delta });
+            writeJobState(job);
+          },
+          onMessage: (delta, fullText, loops) => {
+            job.lastOutputAt = Date.now();
+            if (Array.isArray(loops) && loops.length) {
+              job.loopSummaries = loops;
+            }
+            appendStreamEvent(job, { type: "message", delta });
+            writeJobState(job);
+          },
+          onPlan: (entries) => {
+            job.lastOutputAt = Date.now();
+            job.planEntries = entries;
+            appendStreamEvent(job, { type: "plan", entries });
+            writeJobState(job);
+          },
+          onToolEvent: (toolRecord, phase) => {
+            job.lastOutputAt = Date.now();
+            const snap = watchdog.recordToolEvent(toolRecord, phase);
+            job.toolCallsCount = snap.toolCallsCount;
+            job.consecutiveToolErrors = snap.consecutiveToolErrors;
+            job.toolsTail = snap.toolsTail;
+            job.filesTouched = snap.filesTouched;
+            job.loopTail = snap.loopTail;
+            if (phase === "start" || phase === "finish") {
+              const line = `${toolRecord.title}[${toolRecord.status}]: ${toolRecord.detail || ""}`.trim();
+              appendActivityEntries(job, [line]);
+              appendStreamEvent(job, {
+                type: "tool",
+                phase,
+                tool: toolRecord.title,
+                status: toolRecord.status,
+                detail: toolRecord.detail,
+              });
+              writeJobState(job, { force: true });
+            } else {
+              writeJobState(job);
+            }
+          },
+          onPermissionDenied: ({ toolCall, reason }) => {
+            job.permissionDeniedCount += 1;
+            appendActivityEntries(job, [`denied: ${toolCall?.title || "tool"} (${reason})`]);
+            appendStreamEvent(job, { type: "permission_denied", tool: toolCall?.title, reason });
+            writeJobState(job);
+          },
+          onStderrLine: (line) => {
+            job.lastOutputAt = Date.now();
+            if (!line.startsWith("[cli-chat]")) {
+              appendActivityEntries(job, [`stderr: ${line}`]);
+            }
+          },
+          onWarning: (msg) => {
+            logErr(msg);
+            if (/set_config_option\(model=/i.test(msg)) invalidateModelCache();
+            appendActivityEntries(job, [`warn: ${msg}`]);
+            appendStreamEvent(job, { type: "warning", message: msg });
+            writeJobState(job, { force: true });
+          },
         });
-        newlyInjectedSkills = composed.newlyInjectedSkills;
 
-        persistSessionT0(job, { incrementTurn: false, newlyInjectedSkills });
+        job.acp = acp;
+        job.childPid = acp.pid;
+        slotHandle.updateMeta({ acpPid: acp.pid });
         writeJobState(job, { force: true });
 
-        // 满 8 轮自动原地 /compact，省去新建会话
-        if (!job.sessionEphemeral && !job.sessionCreated && (job.sessionTurns || 0) >= SESSION_BLOAT_WARN_TURNS) {
-          const compacted = await acp.compact();
-          if (compacted) {
-            job.sessionCompacted = true;
-            appendActivityEntries(job, ["compact: 会话已满 8 轮，原地 /compact 压缩完成"]);
-          }
-        }
-
-        let nextPromptText = composed.finalPrompt;
-        while (!job.cancelled && !job.timedOut && !job.stuckTimeout && !job.loopDetected) {
-          turnResult = await acp.promptTurn(nextPromptText);
-          if (job.pendingSteerPrompt) {
-            nextPromptText = job.pendingSteerPrompt;
-            job.pendingSteerPrompt = null;
-            job.steerSeq += 1;
-            job.softAlert = null;
-            watchdog.resetTurnCounters();
-            appendActivityEntries(job, [`steer#${job.steerSeq}: 已同会话注入纠偏指令`]);
-            appendStreamEvent(job, { type: "steer", seq: job.steerSeq });
+        let totalTimer = null;
+        if (timeoutS > 0) {
+          totalTimer = setTimeout(() => {
+            if (job.status !== "running" || job.cancelled) return;
+            job.timedOut = true;
+            appendActivityEntries(job, [`timeout: 达到 ${timeoutS}s，发送云端 session/cancel`]);
             writeJobState(job, { force: true });
-            continue;
-          }
-          break;
+            acp.gracefulClose(3500);
+          }, timeoutS * 1000);
         }
 
-        if (turnResult) {
-          job.content = turnResult.text || acp.turnMessageBuffer || "";
-          if (Array.isArray(turnResult.loopSummaries) && turnResult.loopSummaries.length) {
-            job.loopSummaries = turnResult.loopSummaries;
+        let idleTimer = null;
+        if (idleTimeoutS > 0) {
+          idleTimer = setInterval(() => {
+            if (job.status !== "running" || job.cancelled) return;
+            if (idleMs(job) < idleTimeoutS * 1000) return;
+            job.stuckTimeout = true;
+            clearInterval(idleTimer);
+            idleTimer = null;
+            appendActivityEntries(job, [`idle_timeout: 连续 ${idleTimeoutS}s 零活动，优雅停机`]);
+            writeJobState(job, { force: true });
+            acp.gracefulClose(3500);
+          }, IDLE_CHECK_INTERVAL_MS);
+        }
+
+        const trajTimer = setInterval(() => {
+          if (job.status !== "running" || job.cancelled) return;
+          try {
+            const res = trajWatcher.poll();
+            if (res?.sessionId) {
+              job.trajectorySessionId = res.sessionId;
+              if (!job.sessionId) {
+                job.sessionId = res.sessionId;
+                if (!job.sessionIdSource) job.sessionIdSource = "trajectory";
+                persistSessionT0(job);
+              }
+            }
+            if (res?.grew) job.lastOutputAt = Date.now();
+          } catch {
+            /* ignore */
+          }
+        }, TRAJECTORY_POLL_INTERVAL_MS);
+
+        let missingSessionError = false;
+        let turnResult = null;
+        newlyInjectedSkills = [];
+
+        try {
+          await acp.initialize();
+          const opened = await acp.openSession({
+            acpSessionId: job.acpSessionId || null,
+            conversationId: job.sessionId || null,
+            boundCwd: job.boundCwd || effectiveCwd,
+          });
+          job.acpSessionId = opened.acpSessionId;
+          if (opened.conversationId && !job.sessionId) {
+            job.sessionId = opened.conversationId;
+            if (!job.sessionIdSource) job.sessionIdSource = "cli-store";
+          }
+          if (!job.sessionId && job.acpSessionId) {
+            const mapped = resolveConversationIdFromCliStore(job.acpSessionId);
+            if (mapped) {
+              job.sessionId = mapped;
+              job.discoveredSessionId = mapped;
+              job.sessionIdSource = job.sessionIdSource || "cli-store";
+              trajWatcher.setSessionId(mapped);
+            }
+          }
+
+          const composed = composePrompt(prompt, {
+            mode,
+            taskProfile,
+            rawPrompt,
+            injectSkills,
+            alreadyInjectedSkills: job.existingInjectedSkills,
+          });
+          newlyInjectedSkills = composed.newlyInjectedSkills;
+
+          persistSessionT0(job, { incrementTurn: false, newlyInjectedSkills });
+          writeJobState(job, { force: true });
+
+          // 满 8 轮自动原地 /compact，省去新建会话
+          if (!job.sessionEphemeral && !job.sessionCreated && (job.sessionTurns || 0) >= SESSION_BLOAT_WARN_TURNS) {
+            const compacted = await acp.compact();
+            if (compacted) {
+              job.sessionCompacted = true;
+              appendActivityEntries(job, ["compact: 会话已满 8 轮，原地 /compact 压缩完成"]);
+            }
+          }
+
+          let nextPromptText = composed.finalPrompt;
+          while (!job.cancelled && !job.timedOut && !job.stuckTimeout && !job.loopDetected) {
+            turnResult = await acp.promptTurn(nextPromptText);
+            if (job.pendingSteerPrompt) {
+              nextPromptText = job.pendingSteerPrompt;
+              job.pendingSteerPrompt = null;
+              job.steerSeq += 1;
+              job.softAlert = null;
+              watchdog.resetTurnCounters();
+              appendActivityEntries(job, [`steer#${job.steerSeq}: 已同会话注入纠偏指令`]);
+              appendStreamEvent(job, { type: "steer", seq: job.steerSeq });
+              writeJobState(job, { force: true });
+              continue;
+            }
+            break;
+          }
+
+          if (turnResult) {
+            job.content = turnResult.text || acp.turnMessageBuffer || "";
+            if (Array.isArray(turnResult.loopSummaries) && turnResult.loopSummaries.length) {
+              job.loopSummaries = turnResult.loopSummaries;
+            }
+          }
+        } catch (err) {
+          const msg = String(err?.message || err);
+          job.stderrTail = [acp.stderrTail, msg].filter(Boolean).join("\n");
+          job.content = acp.turnMessageBuffer || "";
+          maybeInvalidateModelCacheOnError(msg);
+          if (err?.isMissingSession || isMissingSessionFailure({ error_message: msg })) {
+            missingSessionError = true;
+            job.missingSessionMessage = msg;
+          } else {
+            job.isError = true;
+          }
+        } finally {
+          if (totalTimer) clearTimeout(totalTimer);
+          if (idleTimer) clearInterval(idleTimer);
+          clearInterval(trajTimer);
+          const closedCode = await acp.gracefulClose(2000).catch(() => -1);
+          job.exitCode = closedCode ?? (job.isError ? 1 : 0);
+          job.acp = null;
+          job.childPid = null;
+        }
+
+        job.durationMs = Date.now() - job.startedAt;
+        if (!job.stderrTail) job.stderrTail = acp.stderrTail;
+        job.stderrPlain = plainStderrLines(job.stderrTail).slice(-20).join("\n");
+        maybeInvalidateModelCacheOnError(job.stderrPlain);
+
+        // 如果 ACP 没回传 17 位 conversationId，先用本地映射库按 ACP UUID 精确解析
+        if (!job.sessionId && job.acpSessionId) {
+          const mapped = resolveConversationIdFromCliStore(job.acpSessionId);
+          if (mapped) {
+            job.sessionId = mapped;
+            job.discoveredSessionId = mapped;
+            if (!job.sessionIdSource) job.sessionIdSource = "cli-store";
           }
         }
-      } catch (err) {
-        const msg = String(err?.message || err);
-        job.stderrTail = [acp.stderrTail, msg].filter(Boolean).join("\n");
-        job.content = acp.turnMessageBuffer || "";
-        if (err?.isMissingSession || isMissingSessionFailure({ error_message: msg })) {
-          missingSessionError = true;
+
+        // 仍未拿到 conversationId 时，再从 doubao --list 反查兜底（仅限已标 [Worker] 的插件会话）
+        if (!job.sessionId && !job.discoveredSessionId && !job.trajectorySessionId) {
+          const listSid = await discoverConversationIdFromList(
+            cwd,
+            job.startedAt,
+            claimedSessionIds(job.id)
+          );
+          if (listSid) {
+            job.discoveredSessionId = listSid;
+            job.sessionId = listSid;
+            job.sessionIdSource = job.sessionIdSource || "list-fallback";
+          }
         } else {
-          job.isError = true;
+          job.sessionId = job.sessionId || job.discoveredSessionId || job.trajectorySessionId || null;
         }
-      } finally {
-        if (totalTimer) clearTimeout(totalTimer);
-        if (idleTimer) clearInterval(idleTimer);
-        clearInterval(trajTimer);
-        const closedCode = await acp.gracefulClose(2000).catch(() => -1);
-        job.exitCode = closedCode ?? (job.isError ? 1 : 0);
-        job.acp = null;
-        job.childPid = null;
-      }
 
-      job.durationMs = Date.now() - job.startedAt;
-      if (!job.stderrTail) job.stderrTail = acp.stderrTail;
-      job.stderrPlain = plainStderrLines(job.stderrTail).slice(-20).join("\n");
-
-      // 如果还没拿到 17 位云端 conversationId（比如需要删除 ephemeral 或重命名），再从 doubao --list 反查兜底
-      if (!job.sessionId && !job.discoveredSessionId && !job.trajectorySessionId) {
-        const listSid = await discoverConversationIdFromList(
-          cwd,
-          job.startedAt,
-          claimedSessionIds(job.id)
-        );
-        if (listSid) {
-          job.discoveredSessionId = listSid;
-          job.sessionId = listSid;
-        }
-      } else {
-        job.sessionId = job.sessionId || job.discoveredSessionId || job.trajectorySessionId || null;
-      }
-
-      if (
-        !job.rotationAttempted &&
-        job.sessionReused &&
-        job.sessionSource === "store" &&
-        (missingSessionError ||
+        const missingSessionDetected =
+          missingSessionError ||
           isMissingSessionFailure({
             is_error: job.isError,
             content: job.content,
             stderr_detail: job.stderrPlain,
             stderr_tail: job.stderrTail,
-          }))
-      ) {
-        const staleId = job.sessionId || job.acpSessionId || sessionId || acpSessionId;
-        clearSessionBinding(job.sessionKey, staleId);
-        logErr(`绑定会话 ${staleId} 已失效（${cwd}），自动清除绑定并用新会话重跑一次`);
-        slotHandle.release();
-        slotHandle = null;
+          });
 
-        const retriedJob = startJob({
-          prompt,
-          cwd,
-          topic: job.topic,
-          mode,
-          taskProfile,
-          rawPrompt,
-          injectSkills,
-          model,
-          effort,
-          sessionKey: job.sessionKey,
-          sessionId: null,
-          acpSessionId: null,
-          timeoutS,
-          idleTimeoutS,
-          checkpointS,
-          maxToolCalls,
-          maxConsecutiveErrors,
-          sessionReused: false,
-          sessionReuseEnforced: false,
-          sessionEphemeral: job.sessionEphemeral,
-          sessionSource: "new",
-          sessionTurns: 0,
-          existingInjectedSkills: [],
-          replacedEntry: null,
-          rotationAttempted: true,
-        });
-        const retried = await retriedJob.promise;
-        retried.job_id = job.id;
-        retried.session_rotated = true;
-        job.status = retried.status;
-        job.isError = retried.is_error;
-        job.sessionId = retried.session_id;
-        job.acpSessionId = retried.acp_session_id;
-        job.sessionTurns = retried.session_turns ?? null;
-        job.resultPayload = retried;
-        writeJobState(job, { force: true });
-        return retried;
+        if (
+          !job.cancelled &&
+          !job.rotationAttempted &&
+          job.sessionReused &&
+          (job.sessionSource === "store" ||
+            job.sessionSource === "store-adopted" ||
+            job.sessionSource === "explicit") &&
+          missingSessionDetected
+        ) {
+          const staleId = job.sessionId || job.acpSessionId || sessionId || acpSessionId;
+          clearSessionBinding(job.sessionKey, staleId);
+          if (job.adoptedFromKey) {
+            clearSessionBinding(job.adoptedFromKey, staleId);
+          }
+          const reasonText = String(
+            job.missingSessionMessage || job.stderrPlain || job.stderrTail || job.content || "会话已失效"
+          )
+            .replace(/\s+/g, " ")
+            .slice(0, 200);
+          const wasExplicit = job.sessionSource === "explicit";
+          logErr(
+            `${wasExplicit ? "显式指定" : "绑定"}会话 ${staleId} 已失效（${reasonText}），${wasExplicit ? "回退" : "自动清除绑定并"}在同一任务内用新会话重跑一次`
+          );
+
+          // 保持同一 job_id 与同一并发槽位，原地重置单次尝试状态并新建会话重跑
+          job.rotationAttempted = true;
+          job.sessionRotated = true;
+          job.sessionResumeFallback = true;
+          job.sessionResumeError = reasonText;
+          if (wasExplicit) job.sessionResumedFrom = staleId || null;
+
+          job.sessionId = null;
+          job.acpSessionId = null;
+          job.discoveredSessionId = null;
+          job.trajectorySessionId = null;
+          job.sessionReused = false;
+          job.sessionReuseEnforced = false;
+          job.sessionSource = "new";
+          job.sessionTurns = 0;
+          job.sessionCreated = true;
+          job.sessionIdSource = null;
+          job.existingInjectedSkills = [];
+          job.replacedEntry = null;
+          job.boundCwd = null;
+          job.adoptedFromKey = null;
+          job.workerTitle = buildWorkerTitle(cwd, job.isolateSession ? job.topic : null);
+
+          job.isError = false;
+          job.timedOut = false;
+          job.stuckTimeout = false;
+          job.loopDetected = false;
+          job.loopReason = "";
+          job.loopTail = [];
+          job.toolCallsCount = 0;
+          job.consecutiveToolErrors = 0;
+          job.permissionDeniedCount = 0;
+          job.toolsTail = [];
+          job.filesTouched = [];
+          job.loopSummaries = [];
+          job.thoughtsTail = [];
+          job.planEntries = [];
+          job.softAlert = null;
+          job.pendingSteerPrompt = null;
+          job.missingSessionMessage = null;
+          job.content = "";
+          job.stderrTail = "";
+          job.stderrPlain = "";
+          job.exitCode = null;
+          job.acp = null;
+          job.childPid = null;
+          job.lastOutputAt = Date.now();
+          appendActivityEntries(job, ["fallback: 原会话已失效，已自动清除绑定并在同一任务内新建会话重跑"]);
+          appendStreamEvent(job, {
+            type: "session_resume_fallback",
+            stale_session_id: staleId || null,
+            reason: reasonText,
+          });
+          writeJobState(job, { force: true });
+          continue;
+        }
+        break;
       }
 
       if (job.cancelled) {
@@ -1661,16 +2053,18 @@ function startJob({
             incrementTurn: !job.cancelled,
             newlyInjectedSkills,
           });
-          // 轮换旧 [Worker] 会话：新会话建好并绑定成功后，安全清理掉同一 topic 被替换的旧会话
-          if (
-            !job.isError &&
-            job.sessionCreated &&
-            replacedEntry &&
-            replacedEntry.session_id !== job.sessionId &&
-            isRotatedSessionSafeToDelete(replacedEntry)
-          ) {
-            await deleteRotatedSession(replacedEntry, cwd);
-          }
+        }
+        // 轮换旧 [Worker] 会话：只要新会话已建立并替换绑定，无论新任务成功或失败都清理旧会话（失败则入账本重试）
+        if (
+          job.sessionCreated &&
+          job.replacedEntry &&
+          job.replacedEntry.session_id !== job.sessionId &&
+          job.replacedEntryUnbound &&
+          isRotatedSessionSafeToDelete(job.replacedEntry) &&
+          !job.rotationCleanupDone
+        ) {
+          job.rotationCleanupDone = true;
+          await deleteRotatedSession(job.replacedEntry, cwd);
         }
       } catch (err) {
         logErr(`会话账本结算失败：${err.message}`);
@@ -1682,6 +2076,13 @@ function startJob({
     } finally {
       slotHandle?.release();
       if (job.sessionEphemeral && job.sessionCreated) {
+        if (!job.sessionId && job.acpSessionId) {
+          const mapped = resolveConversationIdFromCliStore(job.acpSessionId);
+          if (mapped) {
+            job.sessionId = mapped;
+            job.sessionIdSource = job.sessionIdSource || "cli-store";
+          }
+        }
         const delId = job.sessionId || job.discoveredSessionId || job.trajectorySessionId;
         if (delId) {
           await deleteWorkerSession(job, delId).catch(() => {});
@@ -1720,13 +2121,32 @@ async function toolModels() {
       },
     };
   }
+  const annotated = models.map((m) => ({
+    ...(m && typeof m === "object" ? m : { id: String(m) }),
+    allowed: Boolean(m && typeof m === "object" && isAllowedDeepSeekFlash(m)),
+  }));
+  const picked = pickAllowedDeepSeekFlash(models);
+  let resolved;
+  if (picked) {
+    cachedResolvedModel = { ...picked, fetchedAt: Date.now() };
+    resolved = { ...picked, source: "live" };
+  } else {
+    resolved = fallbackResolvedModel(null);
+  }
   return {
     isError: false,
     payload: {
       is_error: false,
-      count: models.length,
-      default_model: models.find((m) => m.is_default)?.id || null,
-      models,
+      allowed_family: ALLOWED_MODEL_FAMILY,
+      resolved_model: resolved.modelId,
+      resolved_model_name: resolved.modelName,
+      resolved_model_source: resolved.source,
+      resolved_live_ids: resolved.liveIds,
+      locked_model: resolved.modelId,
+      model_policy: `策略已动态锁定 ${ALLOWED_MODEL_FAMILY} 系列：默认自动从 doubao model list 解析最新有效版本 ID（缓存 ${MODEL_CACHE_TTL_MS / 60000} 分钟，失败回退 ${FALLBACK_MODEL}），仅允许该系列模型，拒绝切换到其他模型。`,
+      count: annotated.length,
+      default_model: annotated.find((m) => m.is_default)?.id || null,
+      models: annotated,
     },
   };
 }
@@ -1767,7 +2187,7 @@ function normalizeNonNegInt(raw, fallback) {
 }
 
 function progressSnapshot(job) {
-  return {
+  const snap = {
     job_id: job.id,
     status: job.status,
     queue_position: job.queuePosition || 0,
@@ -1794,6 +2214,8 @@ function progressSnapshot(job) {
     idle_timeout_s: job.idleTimeoutS,
     timeout_s: job.timeoutS,
   };
+  if (job.modelNormalizedFrom) snap.model_normalized_from = job.modelNormalizedFrom;
+  return snap;
 }
 
 function findRunningJobInSession(sessionKey) {
@@ -1814,7 +2236,26 @@ async function dispatchJobCommon(args) {
   const taskProfile = normalizeProfile(args.task_profile, mode);
   const rawPrompt = args.raw_prompt === true;
   const injectSkills = Array.isArray(args.inject_skills) ? args.inject_skills : [];
-  const model = typeof args.model === "string" && args.model.trim() ? args.model.trim() : DEFAULT_MODEL;
+  const resolved = await resolveLockedModel();
+  const requestedModel =
+    args.model === undefined || args.model === null ? "" : String(args.model).trim();
+  let model = resolved.modelId;
+  let modelNormalizedFrom = null;
+  if (requestedModel) {
+    const isFamilyId = ALLOWED_MODEL_ID_RE.test(requestedModel);
+    const isLiveId = resolved.liveIds.includes(requestedModel);
+    if (!isFamilyId && !isLiveId) {
+      throw new Error(
+        `doubao-workers 仅允许 ${ALLOWED_MODEL_FAMILY} 系列模型，禁止切换到其他模型（收到: ${requestedModel}）。`
+      );
+    }
+    if (resolved.liveIds.length > 0 && !resolved.liveIds.includes(requestedModel)) {
+      model = resolved.modelId;
+      modelNormalizedFrom = requestedModel;
+    } else {
+      model = requestedModel;
+    }
+  }
   const effort = resolveEffort(args.effort, mode);
   const timeoutS = normalizeTimeout(args.timeout_s);
   const idleTimeoutS = normalizeIdleTimeout(args.idle_timeout_s);
@@ -1825,6 +2266,7 @@ async function dispatchJobCommon(args) {
     DEFAULT_MAX_CONSECUTIVE_ERRORS
   );
 
+  const customJobId = normalizeCustomJobId(args.job_id);
   const plan = resolveSessionPlan(cwd, args);
 
   if (args.allow_parallel !== true) {
@@ -1851,6 +2293,7 @@ async function dispatchJobCommon(args) {
     rawPrompt,
     injectSkills,
     model,
+    modelNormalizedFrom,
     effort,
     sessionKey: plan.sessionKey,
     sessionId: plan.sessionId,
@@ -1867,6 +2310,10 @@ async function dispatchJobCommon(args) {
     sessionTurns: plan.turns,
     existingInjectedSkills: plan.injectedSkills,
     replacedEntry: plan.replacedEntry,
+    boundCwd: plan.boundCwd || null,
+    adoptedFromKey: plan.adoptedFromKey || null,
+    isolateSession: args.isolate_session === true,
+    customJobId,
   });
 
   return { alreadyRunning: false, job, plan };
@@ -1877,9 +2324,18 @@ async function toolRun(args) {
   if (res.alreadyRunning) return { isError: false, payload: res.payload };
 
   const { job } = res;
-  await waitForJob(job, SYNC_WAIT_S);
+  const waitRaw = Number(args.wait_seconds);
+  const waitSeconds =
+    args.wait_seconds !== undefined && Number.isFinite(waitRaw)
+      ? Math.min(Math.max(Math.floor(waitRaw), 1), MAX_CHECK_WAIT_S)
+      : SYNC_WAIT_S;
+  await waitForJob(job, waitSeconds);
 
   if (job.status === "running" || job.status === "queued") {
+    const wakeNote =
+      job.checkpointS > 0
+        ? `每 ${job.checkpointS}s 阶段检查或完工自动唤醒`
+        : "无中途 check-in，任务结束后自动唤醒";
     return {
       isError: false,
       payload: {
@@ -1887,7 +2343,7 @@ async function toolRun(args) {
         detached: true,
         wait_command: waitCommandFor(job.id, job.checkpointS),
         next_action:
-          `任务处于 ${job.status} 状态。请用内置终端后台运行 wait_command 并结束本轮等待唤醒（每 ${job.checkpointS || 600}s 例行监工或完成自动唤醒）。`,
+          `任务处于 ${job.status} 状态。请用内置终端后台运行 wait_command 并结束本轮等待唤醒（${wakeNote}）。`,
       },
     };
   }
@@ -1901,6 +2357,10 @@ async function toolStart(args) {
   if (res.alreadyRunning) return { isError: false, payload: res.payload };
 
   const { job, plan } = res;
+  const wakeNote =
+    job.checkpointS > 0
+      ? `每 ${job.checkpointS}s 阶段检查或完工自动唤醒`
+      : "无中途 check-in，任务结束后自动唤醒";
   const startPayload = {
     job_id: job.id,
     status: job.status,
@@ -1928,10 +2388,13 @@ async function toolStart(args) {
     server_version: SERVER_INFO.version,
     next_action:
       job.status === "queued"
-        ? `全局已有 ${MAX_GLOBAL_CONCURRENT} 个并发任务在运行，本单已自动进入队列第 #${job.queuePosition} 位（排队不扣超时）。请直接后台运行 wait_command 等待自动补位与唤醒。`
-        : `任务已在后台启动。请立刻后台运行 wait_command 并结束本轮等自动唤醒（每 ${job.checkpointS || 600}s 阶段监工或完工唤醒）。`,
+        ? `全局已有 ${MAX_GLOBAL_CONCURRENT} 个并发任务在运行，本单已自动进入队列第 #${job.queuePosition} 位（排队不扣超时）。请直接后台运行 wait_command 等待自动补位与完工唤醒。`
+        : `任务已在后台启动。请立刻后台运行 wait_command 并结束本轮等自动唤醒（${wakeNote}）。`,
   };
+  if (plan.topicIgnored) startPayload.session_topic_ignored = true;
+  if (plan.adoptedFromKey) startPayload.session_adopted_from = plan.adoptedFromKey;
   if (plan.turns !== null) startPayload.session_turns = plan.turns;
+  if (job.modelNormalizedFrom) startPayload.model_normalized_from = job.modelNormalizedFrom;
 
   return { isError: false, payload: startPayload };
 }
@@ -1962,7 +2425,7 @@ async function toolCheck(args) {
       payload: {
         ...progressSnapshot(job),
         wait_command: waitCommandFor(job.id, job.checkpointS),
-        next_action: "请改用内置终端后台运行 wait_command 等待 10 分钟检查点或完工唤醒。",
+        next_action: "请改用内置终端后台运行 wait_command 等待任务结束自动唤醒。",
       },
     };
   }
@@ -2092,7 +2555,7 @@ const COMMON_RUN_PROPS = {
   prompt: {
     type: "string",
     description:
-      "上下文优先（Context-First）的任务工单：写清前序背景与意图、期望产出与质量标尺、建议的 Loop Engineering 自验证方式（输出每轮 [Loop N · 验证结果] 与 [Loop N · 改进计划]），并鼓励在结尾暴露 Open Questions。",
+      "上下文优先（Context-First）的任务工单：写清前序背景与意图、期望产出与质量标尺、建议的 Loop Engineering 自验证方式（输出每轮 [Loop N · 验证结果] 与 [Loop N · 改进计划]），明确列出只需返回的字段与篇幅预算（常规修改 ≤1200 字 / 只读调研 ≤1400 字，不要过程独白或大段原文/日志），并鼓励在结尾暴露必要 Open Questions。",
   },
   cwd: {
     type: "string",
@@ -2100,7 +2563,13 @@ const COMMON_RUN_PROPS = {
   },
   topic: {
     type: "string",
-    description: "可选主题键（同一项目下多个并行主题时使用，默认空即全目录共享 1 个会话）。",
+    description:
+      "已默认忽略（防每步拆新会话）：同一 cwd 下的所有连续任务默认强制复用 1 个常驻豆包会话。仅在同时传入 isolate_session: true 时生效。",
+  },
+  isolate_session: {
+    type: "boolean",
+    description:
+      "默认 false。仅当确实需要在同一 cwd 下强行隔离出独立并行会话时设为 true（须配合 topic）；日常连续步骤严禁开启。",
   },
   mode: {
     type: "string",
@@ -2119,11 +2588,11 @@ const COMMON_RUN_PROPS = {
   inject_skills: {
     type: "array",
     items: { type: "string" },
-    description: "可选，按需注入本地 Skill 指南（如 [\"my-skill\"]），仅在该会话首次出现时附加参考说明。",
+    description: "可选，按需注入本地 Skill 指南（如 [\"demo-crawler\"]），仅在该会话首次出现时附加参考说明。",
   },
   model: {
     type: "string",
-    description: `豆包 CLI 模型 ID，默认 ${DEFAULT_MODEL}。可用值见 doubao_models。`,
+    description: `可选。默认自动从 doubao model list 解析最新 ${ALLOWED_MODEL_FAMILY} 版本；仅允许 ${ALLOWED_MODEL_FAMILY} 系列（旧版 ID 会自动升级为当前在线有效版本），传其他模型将被拒绝。`,
   },
   effort: {
     type: "string",
@@ -2148,7 +2617,7 @@ const COMMON_RUN_PROPS = {
   },
   checkpoint_s: {
     type: "number",
-    description: `wait-job 阶段监工唤醒间隔（秒），默认 ${DEFAULT_CHECKPOINT_S}（10 分钟；传 0 关闭）。到点不杀进程，仅输出思考流与 Loop 简报供审阅。`,
+    description: `可选。wait-job 阶段唤醒间隔（秒），默认 ${DEFAULT_CHECKPOINT_S}（关闭中途 check-in，仅任务结束后自动唤醒）。显式传正数才开启定时检查点与 SOFT_ALERT 提前唤醒。`,
   },
   timeout_s: {
     type: "number",
@@ -2170,6 +2639,11 @@ const COMMON_RUN_PROPS = {
     type: "boolean",
     description: "默认 false（同 cwd::topic 已有活跃单则返回已有 job_id）；全局仍受 2 并发槽位队列约束。",
   },
+  job_id: {
+    type: "string",
+    description:
+      "可选。由主控预生成的随机短 ID（格式 j_<4-32位字母数字>，如 j_a1b2c3d4），用于在同一轮并行调用 doubao_start(job_id) 与 run_command('wait-job.mjs <job_id>')，省去单独挂载的一整轮过桥税。",
+  },
 };
 
 const TOOLS = [
@@ -2180,10 +2654,16 @@ const TOOLS = [
   },
   {
     name: "doubao_run",
-    description: `同步派单并最多等 ${SYNC_WAIT_S}s，超时自动转后台（不杀进程）返回 wait_command。受全局 2 并发槽位排队约束。`,
+    description: `同步派单并最多等 wait_seconds（默认 ${SYNC_WAIT_S}s，上限 ${MAX_CHECK_WAIT_S}s），超时自动转后台（不杀进程）返回 wait_command。适合预计 <45s 的极短快查（免挂载/播报过桥税）。受全局 2 并发槽位排队约束。`,
     inputSchema: {
       type: "object",
-      properties: COMMON_RUN_PROPS,
+      properties: {
+        ...COMMON_RUN_PROPS,
+        wait_seconds: {
+          type: "number",
+          description: `可选。同步等待上限（秒），默认 ${SYNC_WAIT_S}，范围 1–${MAX_CHECK_WAIT_S}。预计 <45s 的快查可传 45。`,
+        },
+      },
       required: ["prompt", "cwd"],
       additionalProperties: false,
     },
@@ -2191,7 +2671,7 @@ const TOOLS = [
   {
     name: "doubao_start",
     description:
-      "【非阻塞派单首选】受跨对话全局 2 并发槽位排队管控（超额自动 queued）。拿到 wait_command 后立即后台运行并结束本轮等待 10 分钟检查点或完工唤醒；方向无误则静默重挂 wait_command，需要纠偏时调 doubao_steer。",
+      "【非阻塞派单首选】受跨对话全局 2 并发槽位排队管控（超额自动 queued）。省 1 轮技巧：主控可预生成随机 job_id（如 j_a1b2c3d4），同轮并行调用 doubao_start(job_id) + run_command('node \"...\\wait-job.mjs\" <job_id>', WaitMsBeforeAsync=500)。未传 job_id 时拿到 wait_command 后立即后台运行并结束本轮，默认无中途 check-in，仅在任务结束后自动唤醒；按需可用 doubao_peek 查看进度或 doubao_steer 纠偏。",
     inputSchema: {
       type: "object",
       properties: COMMON_RUN_PROPS,
@@ -2215,7 +2695,7 @@ const TOOLS = [
   {
     name: "doubao_steer",
     description:
-      "【盘中同会话无损纠偏】当 10 分钟检查点或 SOFT_ALERT 发现 DeepSeek 偏航或原地重写脚本时调用：先发云端 session/cancel 停掉当前偏航轮次，再在同一会话上下文中无缝注入纠偏指令继续运行。",
+      "【按需盘中同会话无损纠偏】需要中途介入偏航任务时调用：先发云端 session/cancel 停掉当前轮次，再在同一会话上下文中无缝注入纠偏指令继续运行。",
     inputSchema: {
       type: "object",
       properties: {
@@ -2384,6 +2864,10 @@ function main() {
     jobStateLastPruneAt = 0;
     pruneJobStateFiles();
     sweepPendingEphemeralDeletes().catch(() => {});
+    const sweepTimer = setInterval(() => {
+      sweepPendingEphemeralDeletes().catch(() => {});
+    }, 5 * 60 * 1000);
+    sweepTimer.unref?.();
   } catch (err) {
     logErr(`初始化任务目录失败：${err.message}`);
   }

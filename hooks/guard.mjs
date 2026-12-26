@@ -15,8 +15,9 @@
  *  2. PreToolUse:
  *     - read_file / view_file: 仅放行 MCP Schema、Skill 文档、图片/媒体、小体积正文 Artifact；
  *       其余项目源码、文档、日志、爬虫产物与截断步输出一律 deny，转交 doubao_start 深入阅读。
- *     - run_command: 放行 1 行调用已有脚本（如本地 CLI / 部署脚本）、wait-job.mjs、git 等；
- *       拦截重型测试套件（pytest/npm test 等）与直接读/扫文件内容的命令行绕过（保留 .env 部署读密钥例外）。
+ *     - run_command: 放行 1 行调用已有脚本（如本地 CLI / 部署脚本）、wait-job.mjs、
+ *       doubao-workers 自身的测试及报告读取、git、wrangler；
+ *       拦截重型测试套件（pytest/npm test 等）与直接读/扫本地文件内容的命令行绕过（保留 .env 部署读密钥例外）。
  *     - edit_file / write_file: 放行 Artifact 撰写与单轮最多 1 次 ≤25 行的微小微调；
  *       拦截批量改代码、第 2 次工作区改动及 >30 行写入，转交 doubao_start(mode="write")。
  */
@@ -31,7 +32,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 // 跨平台动态拼接（Windows / macOS / Linux 各自解析到当前用户主目录）
@@ -60,7 +61,15 @@ function deployEnvRe() {
 // ---- 防漏监听状态（按 conversationId 隔离，过期阈值 10 分钟） ----
 const PENDING_WAIT_TTL_MS = 600000;
 const PENDING_WAIT_DIR = join(tmpdir(), "doubao-workers-jobs");
-const WAIT_JOB_CMD_RE = /wait-job\.mjs/i;
+// 仅精确匹配豆包自己的 wait-job.mjs
+const WAIT_JOB_CMD_RE = /(?:^|[\s"'\\/])wait-job\.mjs(?=$|[\s"';&|])/i;
+const WAIT_JOB_ID_RE = /wait-job\.mjs["']?\s+(j_[a-z0-9][a-z0-9_-]{3,31})(?=$|[\s"';&|])/i;
+const RECENT_WAIT_TTL_MS = 30 * 1000;
+const SMALL_WORKSPACE_READ_MAX_BYTES = 8 * 1024;
+const TURN_WORKSPACE_READ_MAX_FILES = 2;
+const TURN_WORKSPACE_READ_MAX_BYTES = 16 * 1024;
+const HANDOVER_HINT =
+  "若本轮已对前序文件做了局部微调，请将已改文件现状与剩余跨文件需求一并写入 doubao_start(mode=\"write\") 交豆包接力收口并跑测试，切勿半途搁置或尝试行号切片绕过。";
 const PENDING_WAIT_REMINDER =
   "你刚刚调用了 doubao_start！严禁轮询 doubao_check，必须立刻调用 run_command 后台执行返回的 wait_command（WaitMsBeforeAsync=500），挂载后再结束本轮等待自动唤醒。";
 const PENDING_WAIT_STOP_REASON =
@@ -69,8 +78,13 @@ const PENDING_WAIT_STOP_REASON =
 const MEDIA_EXT_RE = /\.(png|jpe?g|webp|gif|bmp|ico|pdf|mp4|mov|webm|mp3|wav|ogg|svg)$/i;
 const SKILL_DOC_EXT_RE = /\.(md|txt|json)$/i;
 const TEST_SUITE_RE = /\b(pytest|vitest|jest|cargo\s+test|go\s+test|npm\s+test|pnpm\s+test|yarn\s+test|unittest)\b/i;
-const SHELL_DUMP_RE =
-  /\b(Get-Content|Select-String|ReadAllText|ReadAllLines|findstr)\b|(^|[;&|\n]\s*)(cat|type|head|tail|more|less|grep|rg|gc|sls)\s+/i;
+// 仅拦截明显涉及本地大量读写的重负载命令（绝不误杀管道过滤 stdout 或远端 ssh/adb/curl 运维命令）
+const HEAVY_LOCAL_SEARCH_RE =
+  /(?:^|[;&|\n]\s*)rg\s+|\bSelect-String\b[^\n;|&]*(?:-Path\b|-LiteralPath\b|\*\.[a-z0-9]+)|(?:^|[;&\n]\s*)Select-String\s+|(?:^|[;&|\n]\s*)grep\s+(?:[^\n;|&]*\s)?-(?:[a-z]*[rR][a-z]*|-recursive)\b|\bfindstr\b[^\n;|&]*\/[a-z]*s\b/i;
+const LOCAL_FILE_DUMP_RE =
+  /\b(?:Get-Content|ReadAllText|ReadAllLines)\b|(?:^|[;&\n]\s*)(?:gc|cat|type)\s+/i;
+const LOCAL_DRIVE_DUMP_RE =
+  /(?:^|[;&\n"']\s*)(?:cat|type)\s+[^\n;|&"']*[a-z]:[\\/]/i;
 
 function normPath(p) {
   return String(p || "")
@@ -98,7 +112,7 @@ function readState(stateFile) {
 function writeState(stateFile, data) {
   try {
     if (!stateFile) return;
-    mkdirSync(dirname(stateFile), { recursive: true });
+    mkdirSync(join(stateFile, ".."), { recursive: true });
     writeFileSync(stateFile, JSON.stringify(data, null, 2), "utf8");
   } catch {
     /* fail-open */
@@ -153,6 +167,54 @@ export function hasFreshPendingWait(payload = {}, now = Date.now()) {
   }
 }
 
+/** 同轮并行挂载 wait-job.mjs <job_id> 记录文件（30s TTL，防止 PostToolUse 竞态误报） */
+function recentWaitFile(payload = {}) {
+  return join(PENDING_WAIT_DIR, `.recent-wait-${safeConvId(payload)}.json`);
+}
+
+function extractWaitJobId(cmd) {
+  const m = String(cmd || "").match(WAIT_JOB_ID_RE);
+  return m ? m[1].toLowerCase() : null;
+}
+
+function extractDoubaoStartJobId(args = {}) {
+  let inner = args?.Arguments;
+  if (typeof inner === "string") {
+    try {
+      inner = JSON.parse(inner);
+    } catch {
+      inner = null;
+    }
+  }
+  const candidate =
+    inner && typeof inner === "object" && typeof inner.job_id === "string"
+      ? inner.job_id
+      : typeof args?.job_id === "string"
+        ? args.job_id
+        : "";
+  const trimmed = candidate.trim().toLowerCase();
+  return trimmed || null;
+}
+
+function markRecentWait(payload = {}, jobId, now = Date.now()) {
+  if (!jobId) return;
+  writeState(recentWaitFile(payload), { jobId: String(jobId).toLowerCase(), ts: now });
+}
+
+function hasRecentWaitForJob(payload = {}, jobId, now = Date.now()) {
+  if (!jobId) return false;
+  const file = recentWaitFile(payload);
+  try {
+    if (!existsSync(file)) return false;
+    const obj = JSON.parse(readFileSync(file, "utf8"));
+    const ts = Number(obj?.ts);
+    if (!Number.isFinite(ts) || now - ts > RECENT_WAIT_TTL_MS) return false;
+    return String(obj?.jobId || "").toLowerCase() === String(jobId).toLowerCase();
+  } catch {
+    return false;
+  }
+}
+
 export function evaluatePreInvocation(payload = {}) {
   const num = Number(payload.invocationNum);
   if (!Number.isFinite(num)) {
@@ -160,15 +222,30 @@ export function evaluatePreInvocation(payload = {}) {
   }
 
   if (num === 0) {
+    if (payload?.artifactDirectoryPath) {
+      const stateFile = join(payload.artifactDirectoryPath, "scratch", ".doubao_guard_state.json");
+      const key = turnKeyFor(payload);
+      const state = readState(stateFile);
+      if (state.routingInjectedTurnKey === key) {
+        return {};
+      }
+      writeState(stateFile, {
+        ...state,
+        routingInjectedTurnKey: key,
+        updatedAt: new Date().toISOString(),
+      });
+    }
     return {
       injectSteps: [
         {
           systemMessage: {
             systemMessage:
               "【算力路由铁律 · doubao-workers 已启用】\n" +
-              `1. 禁止亲自 read_file 阅读项目源码、文档、日志或爬虫产出的大数据文件——阅读前无法预知工作量，请先读 ${SCHEMA_HINT} 后用 call_mcp_tool(ServerName=\"doubao-workers_doubao\", ToolName=\"doubao_start\") 委派给豆包。\n` +
-              "2. 只需 1 行工具调用的已有脚本（如本地 CLI 脚本 / 部署命令）可直接 run_command 执行；但若脚本输出大量数据需要阅读提取，必须交给 doubao_start 做语义解析。\n" +
-              "3. Plan 与 Execute 双阶段同步遵守：Plan 阶段用 doubao_start(mode=\"read-only\") 摸底；写 <plan> 时必须把代码修改与跑测试明确写为 doubao_start(mode=\"write\") 委派执行。",
+              `1. 动态小文件直读预算：单文件 ≤8KB 且单轮累计 ≤2 文件/16KB 由钩子自动放行直读；超限或未知大文件自动 0 字节熔断，请先读 ${SCHEMA_HINT} 后用 doubao_start 委派。改前先确认无跨文件波及，一旦撞闸须带已改文件现状交豆包接力收口。\n` +
+              "2. 轻量 CLI/API 脚本直跑：单次 `curl`、`git`、部署等已有脚本由主控直接 1 行执行（输出 ≤24KB 直接收工）；若输出溢写 >24KB 到 `output.txt`，再把路径交 doubao_start 解析。\n" +
+              "3. Plan 与 Execute 双阶段同步遵守：Plan 阶段大范围/超限摸底用 doubao_start(mode=\"read-only\")；写 <plan> 时跨文件修改与测试套件必须显式规划为 doubao_start(mode=\"write\")。\n" +
+              "4. 模型锁定：日常源码阅读、修改、测试与调研一律委派 doubao_start（动态锁定 DeepSeek V4.1 Flash 系列，自动解析最新版本，禁止切换其他模型）；不配置其他 Worker 自动 fallback。\n" +
+              "5. 省过桥税、真正复用会话与极简自主汇报：doubao_start 默认关闭中途 check-in，仅完工唤醒；派单可预生成随机 `job_id` 同轮并行挂载 `wait-job.mjs <job_id>`（省 1 轮），预计 <45s 的极短快查可按需用同步 `doubao_run(wait_seconds=45)`（2 轮收工）。同一 cwd 连续任务默认复用同一豆包会话。派单明确约束豆包只返回高密度结论（常规修改 ≤1200 字 / 只读调研 ≤1400 字）。完工后严禁粘贴多段原始 curl/HTTP 报文或冗长过程，汇报尽量 ≤15 行，只说「执行结果 + 下一步需要用户做什么」；有明确决策且非高敏/个人偏好审批时直接自主推进。",
           },
         },
       ],
@@ -254,6 +331,19 @@ function evaluateReadFile(rawPath, payload, { statFn = statSync, existsFn = exis
       }
       return { decision: "allow" };
     }
+    if (/^\.system_generated\/steps\/[^/]+\/output\.txt$/.test(rel)) {
+      try {
+        if (existsFn(rawPath) && statFn(rawPath).size <= 24 * 1024) {
+          return { decision: "allow" };
+        }
+      } catch {
+        /* fall through to deny */
+      }
+      return {
+        decision: "deny",
+        reason: `算力路由拦截：步骤输出超过 24KB（${rawPath}），请交给 doubao_start 处理。`,
+      };
+    }
     if (rel.startsWith(".system_generated/")) {
       return {
         decision: "deny",
@@ -274,7 +364,7 @@ function evaluateReadFile(rawPath, payload, { statFn = statSync, existsFn = exis
     return { decision: "allow" };
   }
 
-  // 5. Doubao worker truncated-report dumps (<tmpdir>/doubao-workers-reports/j_*.md)
+  // 5. Worker truncated-report dumps (<tmpdir>/doubao-workers-reports/*.md)
   //    这些是主控必须亲自读的最终产物摘要，放行直读；体积 >64 KB 仍交给 doubao_start 提炼。
   if (/\/doubao-workers-reports\/[^/]+\.md$/.test(np)) {
     try {
@@ -290,9 +380,50 @@ function evaluateReadFile(rawPath, payload, { statFn = statSync, existsFn = exis
     return { decision: "allow" };
   }
 
+  // 6. Dynamic small-file workspace direct-read budget (single <= 8 KB, per-turn <= 2 files & <= 16 KB)
+  try {
+    if (existsFn(rawPath)) {
+      const st = statFn(rawPath);
+      if (st && (typeof st.isFile !== "function" || st.isFile()) && Number.isFinite(st.size)) {
+        if (st.size > SMALL_WORKSPACE_READ_MAX_BYTES) {
+          return {
+            decision: "deny",
+            reason: `算力路由拦截：文件体积 ${(st.size / 1024).toFixed(1)}KB 超过 8KB 直读上限（${rawPath}），请先看 Schema（${SCHEMA_HINT}）并用 doubao_start 委派阅读/处理。${HANDOVER_HINT}`,
+          };
+        }
+        if (payload?.artifactDirectoryPath) {
+          const stateFile = join(payload.artifactDirectoryPath, "scratch", ".doubao_guard_state.json");
+          const key = turnKeyFor(payload);
+          const state = readState(stateFile);
+          const prevFiles = state.readTurnKey === key ? Number(state.workspaceReadFiles) || 0 : 0;
+          const prevBytes = state.readTurnKey === key ? Number(state.workspaceReadBytes) || 0 : 0;
+          if (
+            prevFiles + 1 > TURN_WORKSPACE_READ_MAX_FILES ||
+            prevBytes + st.size > TURN_WORKSPACE_READ_MAX_BYTES
+          ) {
+            return {
+              decision: "deny",
+              reason: `算力路由拦截：本轮已达小文件直读预算上限（最多 ${TURN_WORKSPACE_READ_MAX_FILES} 文件 / 16KB，当前已读 ${prevFiles} 文件 ${(prevBytes / 1024).toFixed(1)}KB，本次 ${rawPath} 为 ${(st.size / 1024).toFixed(1)}KB），属于跨文件任务，请委派 doubao_start 处理。${HANDOVER_HINT}`,
+            };
+          }
+          writeState(stateFile, {
+            ...state,
+            readTurnKey: key,
+            workspaceReadFiles: prevFiles + 1,
+            workspaceReadBytes: prevBytes + st.size,
+            updatedAt: new Date().toISOString(),
+          });
+        }
+        return { decision: "allow" };
+      }
+    }
+  } catch {
+    /* fall through to deny */
+  }
+
   return {
     decision: "deny",
-    reason: `算力路由拦截：读取文件前无法预知工作量，禁止主控直接 read_file 读取（${rawPath}）。请先读取工具 Schema（${SCHEMA_HINT}）并用 call_mcp_tool 派发给 doubao_start（只读调研传 mode="read-only"）。`,
+    reason: `算力路由拦截：无法确认文件体积或文件不存在（${rawPath}），请委派 doubao_start 排查（Schema 见 ${SCHEMA_HINT}）。`,
   };
 }
 
@@ -303,7 +434,7 @@ function evaluateRunCommand(cmdRaw) {
   // Always allow wait-job.mjs & doubao CLI & doubao-workers own verification tests
   // Also allow dumping the doubao truncated-report .md files (final deliverables the orchestrator must read itself)
   if (
-    /wait-job\.mjs/i.test(cmd) ||
+    WAIT_JOB_CMD_RE.test(cmd) ||
     /doubao-workers[\\/]tests[\\/]/i.test(cmd) ||
     /doubao-workers-reports[\\/].*\.md/i.test(cmd) ||
     /^\s*node\s+--check\b/i.test(cmd)
@@ -319,18 +450,44 @@ function evaluateRunCommand(cmdRaw) {
     };
   }
 
-  // Block shell file-dump / repo-scan bypasses (allow .env token extraction for deploy commands)
-  if (SHELL_DUMP_RE.test(cmd)) {
-    const isEnvSecretExtract =
-      /\.env\b/i.test(cmd) &&
-      deployEnvRe().test(cmd) &&
-      !/\.(py|js|mjs|ts|html|json|md|csv|log|txt)\b/i.test(cmd);
-    if (!isEnvSecretExtract) {
+  const isEnvSecretExtract =
+    /\.env\b/i.test(cmd) &&
+    deployEnvRe().test(cmd) &&
+    !/\.(py|js|mjs|ts|html|json|md|csv|log|txt)\b/i.test(cmd);
+
+  const isRemoteOrDeviceCmd =
+    /^\s*(?:ssh|adb|curl(?:\.exe)?)\b/i.test(cmd) ||
+    (/^\s*@['"]/.test(cmd) && /\|\s*(?:ssh|python3?)\b/i.test(cmd));
+
+  if (isRemoteOrDeviceCmd) {
+    // 远端/设备/管道 here-string 运维命令默认放行，仅拦截混入的本地 Windows 文件倾倒或带盘符路径扫描
+    const hasLocalWinDump =
+      /\b(?:Get-Content|ReadAllText|ReadAllLines)\b/i.test(cmd) ||
+      LOCAL_DRIVE_DUMP_RE.test(cmd) ||
+      (HEAVY_LOCAL_SEARCH_RE.test(cmd) && /(?:^|[\s"'=])[a-z]:[\\/]/i.test(cmd));
+    if (hasLocalWinDump && !isEnvSecretExtract) {
       return {
         decision: "deny",
-        reason: `算力路由拦截：禁止用命令行工具（Get-Content / Select-String / cat / rg 等）直接倾倒或扫描文件内容。请改用 doubao_start 委派 Doubao Worker 检索与提取（Schema 见 ${SCHEMA_HINT}）。`,
+        reason: `算力路由拦截：远端/设备命令中混入了本地大文件读取或扫描。小文件（≤8KB）请改用 read_file，大文件或多文件请委派 doubao_start（Schema 见 ${SCHEMA_HINT}）。`,
       };
     }
+    return { decision: "allow" };
+  }
+
+  // 黑名单 1：本地递归全仓搜索
+  if (HEAVY_LOCAL_SEARCH_RE.test(cmd) && !isEnvSecretExtract) {
+    return {
+      decision: "deny",
+      reason: `算力路由拦截：禁止用命令行工具（rg / Select-String -Path / grep -r / findstr /s）扫描本地仓库。请改用 doubao_start 委派 Doubao Worker 检索与提取（Schema 见 ${SCHEMA_HINT}）。`,
+    };
+  }
+
+  // 黑名单 2：直接倾倒本地文件（保留 .env 部署密钥提取例外）
+  if (LOCAL_FILE_DUMP_RE.test(cmd) && !isEnvSecretExtract) {
+    return {
+      decision: "deny",
+      reason: `算力路由拦截：禁止用命令行工具（Get-Content / cat / type 等）直接倾倒本地文件内容。小文件（≤8KB）请改用 read_file，大文件或多文件请委派 doubao_start（Schema 见 ${SCHEMA_HINT}）。`,
+    };
   }
 
   return { decision: "allow" };
@@ -362,7 +519,7 @@ function evaluateFileMutation(toolName, args, payload) {
   if (isWriteTool && lineCount(content) > 30) {
     return {
       decision: "deny",
-      reason: `算力路由拦截：向工作区写入超过 30 行代码/文本（${rawPath}）必须委派 doubao_start(mode="write") 执行（Schema 见 ${SCHEMA_HINT}）。`,
+      reason: `算力路由拦截：向工作区写入超过 30 行代码/文本（${rawPath}）必须委派 doubao_start(mode="write") 执行（Schema 见 ${SCHEMA_HINT}）。${HANDOVER_HINT}`,
     };
   }
 
@@ -376,7 +533,7 @@ function evaluateFileMutation(toolName, args, payload) {
     if (editsArr.length > 2) {
       return {
         decision: "deny",
-        reason: `算力路由拦截：单次包含 ${editsArr.length} 处批量编辑（${rawPath}），请委派 doubao_start(mode="write") 执行（Schema 见 ${SCHEMA_HINT}）。`,
+        reason: `算力路由拦截：单次包含 ${editsArr.length} 处批量编辑（${rawPath}），请委派 doubao_start(mode="write") 执行（Schema 见 ${SCHEMA_HINT}）。${HANDOVER_HINT}`,
       };
     }
     for (const ed of editsArr) {
@@ -385,7 +542,7 @@ function evaluateFileMutation(toolName, args, payload) {
       if (tLines > 25 || rLines > 25) {
         return {
           decision: "deny",
-          reason: `算力路由拦截：编辑片段超过 25 行（${rawPath}），请委派 doubao_start(mode="write") 执行。`,
+          reason: `算力路由拦截：编辑片段超过 25 行（${rawPath}），请委派 doubao_start(mode="write") 执行。${HANDOVER_HINT}`,
         };
       }
     }
@@ -395,7 +552,7 @@ function evaluateFileMutation(toolName, args, payload) {
     if (tLines > 25 || rLines > 25) {
       return {
         decision: "deny",
-        reason: `算力路由拦截：单处编辑超过 25 行（${rawPath}），请委派 doubao_start(mode="write") 执行。`,
+        reason: `算力路由拦截：单处编辑超过 25 行（${rawPath}），请委派 doubao_start(mode="write") 执行。${HANDOVER_HINT}`,
       };
     }
   }
@@ -409,10 +566,15 @@ function evaluateFileMutation(toolName, args, payload) {
     if (prev >= 1) {
       return {
         decision: "deny",
-        reason: `算力路由拦截：本轮已执行过 1 次工作区微调，继续改动多个文件/多处位置请委派 doubao_start(mode="write")（Schema 见 ${SCHEMA_HINT}）。`,
+        reason: `算力路由拦截：本轮已执行过 1 次工作区微调，继续改动多个文件/多处位置请委派 doubao_start(mode="write")（Schema 见 ${SCHEMA_HINT}）。${HANDOVER_HINT}`,
       };
     }
-    writeState(stateFile, { turnKey: key, workspaceEdits: prev + 1, updatedAt: new Date().toISOString() });
+    writeState(stateFile, {
+      ...state,
+      turnKey: key,
+      workspaceEdits: prev + 1,
+      updatedAt: new Date().toISOString(),
+    });
   }
 
   return { decision: "allow" };
@@ -429,8 +591,12 @@ export function evaluatePreToolUse(payload = {}, deps = {}) {
 
   if (toolName === "run_command") {
     const cmd = args.CommandLine || args.command || "";
-    // 后台挂载 wait-job 的动作一发起即视为已监听，立刻清标记（避免后续 Stop 误拦截）
-    if (WAIT_JOB_CMD_RE.test(String(cmd))) clearPendingWait(payload);
+    // 后台挂载 wait-job 的动作一发起即视为已监听，立刻清标记并记录最近挂载 jobId（防同轮并行竞态）
+    if (WAIT_JOB_CMD_RE.test(String(cmd))) {
+      clearPendingWait(payload);
+      const wid = extractWaitJobId(cmd);
+      if (wid) markRecentWait(payload, wid);
+    }
     return evaluateRunCommand(cmd);
   }
 
@@ -457,12 +623,18 @@ export function evaluatePostToolUse(payload = {}) {
   if (payload?.error) return {};
 
   if (toolName === "call_mcp_tool" && args?.ToolName === "doubao_start") {
+    const startJobId = extractDoubaoStartJobId(args);
+    if (startJobId && hasRecentWaitForJob(payload, startJobId)) {
+      return {};
+    }
     markPendingWait(payload);
     return {};
   }
 
   if (toolName === "run_command" && WAIT_JOB_CMD_RE.test(String(args.CommandLine || args.command || ""))) {
     clearPendingWait(payload);
+    const wid = extractWaitJobId(args.CommandLine || args.command || "");
+    if (wid) markRecentWait(payload, wid);
     return {};
   }
 
@@ -518,13 +690,9 @@ function main() {
   process.stdout.write(`${JSON.stringify(result)}\n`);
 }
 
-const entrySelf = fileURLToPath(import.meta.url);
-const entryArg = process.argv[1] ? resolve(process.argv[1]) : "";
 const isEntry =
-  Boolean(entryArg) &&
-  (process.platform === "win32"
-    ? entrySelf.toLowerCase() === entryArg.toLowerCase()
-    : entrySelf === entryArg);
+  Boolean(process.argv[1]) &&
+  fileURLToPath(import.meta.url).toLowerCase() === String(process.argv[1]).toLowerCase();
 if (isEntry) {
   main();
 }

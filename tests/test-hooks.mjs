@@ -25,19 +25,15 @@ const __dirname = dirname(fileURLToPath(import.meta.url));
 const PLUGIN_ROOT = resolve(__dirname, "..");
 const GUARD_REL = join("hooks", "guard.mjs");
 const HOME = homedir();
-
-const tempRoot = mkdtempSync(join(tmpdir(), "doubao-hooks-test-"));
-const demoRoot = join(tempRoot, "demo-project");
-const artDir = join(tempRoot, "artifacts");
-mkdirSync(demoRoot, { recursive: true });
-mkdirSync(join(artDir, "scratch"), { recursive: true });
-mkdirSync(join(artDir, ".system_generated", "steps", "7"), { recursive: true });
-mkdirSync(join(artDir, ".system_generated", "tasks"), { recursive: true });
-
 const schemaJson = join(HOME, ".gemini", "antigravity", "mcp", "doubao-workers_doubao", "doubao_start.json");
 const skillDoc = join(HOME, ".gemini", "config", "skills", "demo-crawler", "SKILL.md");
 const waitJobScript = join(PLUGIN_ROOT, "server", "wait-job.mjs");
-const unitTestScript = join(PLUGIN_ROOT, "tests", "unit-2.0.mjs");
+
+const tempRoot = mkdtempSync(join(tmpdir(), "doubao-hooks-test-"));
+const artDir = join(tempRoot, "artifacts");
+mkdirSync(join(artDir, "scratch"), { recursive: true });
+mkdirSync(join(artDir, ".system_generated", "steps", "7"), { recursive: true });
+mkdirSync(join(artDir, ".system_generated", "tasks"), { recursive: true });
 
 const smallArt = join(artDir, "plan.md");
 writeFileSync(smallArt, "# Report\nOK\n", "utf8");
@@ -46,8 +42,11 @@ writeFileSync(largeArt, "x".repeat(40 * 1024), "utf8");
 const scrapedScratch = join(artDir, "scratch", "scraper_results.json");
 writeFileSync(scrapedScratch, "{}", "utf8");
 const stepDump = join(artDir, ".system_generated", "steps", "7", "output.txt");
-writeFileSync(stepDump, "big output", "utf8");
-const smallTaskLog = join(artDir, ".system_generated", "tasks", "job-1.log");
+writeFileSync(stepDump, "x".repeat(30 * 1024), "utf8");
+mkdirSync(join(artDir, ".system_generated", "steps", "8"), { recursive: true });
+const smallStepDump = join(artDir, ".system_generated", "steps", "8", "output.txt");
+writeFileSync(smallStepDump, "small step output", "utf8");
+const smallTaskLog = join(artDir, ".system_generated", "tasks", "task_demo.log");
 writeFileSync(smallTaskLog, "Passed 100%", "utf8");
 
 function runGuard(payload) {
@@ -103,8 +102,9 @@ try {
     const mcpCfg = JSON.parse(readFileSync(join(PLUGIN_ROOT, "mcp_config.json"), "utf8"));
     assert.equal(mcpCfg.mcpServers.doubao.env.DOUBAO_WORKER_TIMEOUT_S, "3600");
     assert.equal(mcpCfg.mcpServers.doubao.env.DOUBAO_WORKER_IDLE_TIMEOUT_S, "600");
-    assert.equal(mcpCfg.mcpServers.doubao.env.DOUBAO_CHECKPOINT_S, "600");
+    assert.equal(mcpCfg.mcpServers.doubao.env.DOUBAO_CHECKPOINT_S, "0");
     assert.equal(mcpCfg.mcpServers.doubao.env.DOUBAO_MAX_CONCURRENT_JOBS, "2");
+    assert.equal(mcpCfg.mcpServers.doubao.env.DOUBAO_WORKER_MODEL, "person-deepseek-v4-1-flash-261017");
   });
 
   test("PreInvocation injects only at invocationNum=0 with strict protojson shape", () => {
@@ -118,7 +118,40 @@ try {
     const sysText = res0.injectSteps[0].systemMessage.systemMessage;
     assert.match(sysText, /doubao_start/);
     assert.match(sysText, /Plan 与 Execute/);
+    assert.match(sysText, /模型锁定/);
+    assert.match(sysText, /禁止切换其他模型/);
+    assert.match(sysText, /动态小文件直读预算/);
+    assert.match(sysText, /动态锁定 DeepSeek V4\.1 Flash/);
+    assert.match(sysText, /复用同一豆包会话/);
+    assert.match(sysText, /自主推进/);
     assert.equal(res0.terminationBehavior, "");
+
+    // 同轮次后台唤醒去重（带 artifactDirectoryPath 时第 2 次 invocationNum=0 返回 {}）
+    const dedupConv = `c-dedup-${Date.now()}`;
+    const firstWake = runGuard({
+      hookEventName: "PreInvocation",
+      invocationNum: 0,
+      conversationId: dedupConv,
+      lastUserInput: "修这个 bug",
+      artifactDirectoryPath: artDir,
+    });
+    assert.equal(firstWake.injectSteps.length, 1);
+    const secondWake = runGuard({
+      hookEventName: "PreInvocation",
+      invocationNum: 0,
+      conversationId: dedupConv,
+      lastUserInput: "修这个 bug",
+      artifactDirectoryPath: artDir,
+    });
+    assert.deepEqual(secondWake, {}, "同轮次后台唤醒不得重复注入 PreInvocation 铁律");
+    const nextTurnWake = runGuard({
+      hookEventName: "PreInvocation",
+      invocationNum: 0,
+      conversationId: dedupConv,
+      lastUserInput: "下一个问题",
+      artifactDirectoryPath: artDir,
+    });
+    assert.equal(nextTurnWake.injectSteps.length, 1, "新用户轮次应重新注入");
 
     const res1 = runGuard({
       hookEventName: "PreInvocation",
@@ -128,12 +161,12 @@ try {
     assert.deepEqual(res1, {});
   });
 
-  test("PreToolUse read_file allows schemas/skills/media/small artifacts & denies code/data", () => {
+  test("PreToolUse read_file allows schemas/skills/media/small artifacts & enforces dynamic <=8KB / 2-file / 16KB workspace budget", () => {
     // Allowlist
     assert.equal(preTool("read_file", { Path: schemaJson }).decision, "allow");
     assert.equal(preTool("read_file", { Path: skillDoc }).decision, "allow");
     assert.equal(
-      preTool("read_file", { Path: join(tempRoot, "screenshot.png") }).decision,
+      preTool("read_file", { Path: "D:\\temp\\screenshot.png" }).decision,
       "allow"
     );
     assert.equal(
@@ -142,16 +175,46 @@ try {
     );
     assert.equal(preTool("read_file", { Path: smallArt }).decision, "allow");
     assert.equal(preTool("read_file", { Path: smallTaskLog }).decision, "allow");
+    assert.equal(preTool("read_file", { Path: smallStepDump }).decision, "allow");
 
-    // Denylist
-    for (const bad of [
-      join(demoRoot, "scripts", "build_pages.py"),
-      join(demoRoot, "CHANGELOG.md"),
-      scrapedScratch,
-      stepDump,
-      largeArt,
-    ]) {
-      const r = preTool("read_file", { Path: bad });
+    // Deterministic workspace fixtures for dynamic small-file read budget
+    const wsDir = join(tempRoot, "ws-budget");
+    mkdirSync(wsDir, { recursive: true });
+    const smallWs1 = join(wsDir, "a.js");
+    const smallWs2 = join(wsDir, "b.js");
+    const smallWs3 = join(wsDir, "c.js");
+    const small8a = join(wsDir, "eight_a.js");
+    const small8b = join(wsDir, "eight_b.js");
+    const bigWs = join(wsDir, "big.js");
+    const missingWs = join(wsDir, "missing.py");
+    writeFileSync(smallWs1, "x".repeat(2 * 1024), "utf8");
+    writeFileSync(smallWs2, "x".repeat(3 * 1024), "utf8");
+    writeFileSync(smallWs3, "x".repeat(2 * 1024), "utf8");
+    writeFileSync(small8a, "x".repeat(8 * 1024), "utf8");
+    writeFileSync(small8b, "x".repeat(8 * 1024), "utf8");
+    writeFileSync(bigWs, "x".repeat(12 * 1024), "utf8");
+
+    // 2 small files allowed per turn, 3rd denied with handover hint
+    assert.equal(preTool("read_file", { Path: smallWs1 }, { userInput: "turn-read-budget" }).decision, "allow");
+    assert.equal(preTool("read_file", { Path: smallWs2 }, { userInput: "turn-read-budget" }).decision, "allow");
+    const thirdRead = preTool("read_file", { Path: smallWs3 }, { userInput: "turn-read-budget" });
+    assert.equal(thirdRead.decision, "deny");
+    assert.match(thirdRead.reason, /doubao_start/);
+    assert.match(thirdRead.reason, /接力/);
+
+    // Boundary: two 8KB files = 16KB allowed in fresh turn; 12KB single file denied
+    assert.equal(preTool("read_file", { Path: small8a }, { userInput: "turn-read-bytes" }).decision, "allow");
+    assert.equal(preTool("read_file", { Path: small8b }, { userInput: "turn-read-bytes" }).decision, "allow");
+    const bigRead = preTool("read_file", { Path: bigWs }, { userInput: "turn-read-big" });
+    assert.equal(bigRead.decision, "deny");
+    assert.match(bigRead.reason, /12\.0KB/);
+    assert.match(bigRead.reason, /8KB/);
+    assert.match(bigRead.reason, /doubao_start/);
+    assert.match(bigRead.reason, /接力/);
+
+    // Denylist (non-existent / scratch / >24KB step dump / >32KB artifact)
+    for (const bad of [missingWs, scrapedScratch, stepDump, largeArt]) {
+      const r = preTool("read_file", { Path: bad }, { userInput: "turn-read-deny" });
       assert.equal(r.decision, "deny", `Expected deny for read_file(${bad})`);
       assert.match(r.reason, /doubao_start/);
     }
@@ -160,12 +223,19 @@ try {
   test("PreToolUse run_command allows one-line existing scripts & deploy, denies pytest & file dumps", () => {
     // Allowed
     for (const okCmd of [
-      `python "${join(HOME, ".gemini", "config", "skills", "demo-crawler", "scripts", "scraper.py")}" --kw "demo-query"`,
+      `python "${join(HOME, ".gemini", "config", "skills", "demo-crawler", "scripts", "crawl.py")}" --kw "demo"`,
       `node "${waitJobScript}" j_12345678`,
       "git status --short",
       "$env:DEPLOY_API_TOKEN=(Get-Content ..\\demo-project\\.env | Select-String '^DEPLOY_API_TOKEN='); npx wrangler deploy",
-      `python "${join(demoRoot, "scripts", "deploy.py")}"`,
-      `node "${unitTestScript}"`,
+      `python "${join(tempRoot, "demo-project", "scripts", "deploy_to_server.py")}"`,
+      `node '${join(PLUGIN_ROOT, "tests", "unit-2.0.mjs")}'`,
+      'ssh remote-host "curl -s http://127.0.0.1:8000/health | grep -Eo \'ok|200\'"',
+      "curl.exe -s -i https://example.com/health | grep -i access-control",
+      'ssh -G remote-host | Select-String -Pattern "^(hostname|user) "',
+      'curl.exe -sL "https://example.com/" | Select-String -Pattern "605|M10"',
+      'adb shell "settings list global" | Select-String -Pattern "adb"',
+      "@'\nls -laht /tmp | head -n 40\n'@ | ssh remote-host bash -s",
+      "@'\nimport os\nprint('ok')\n'@ | ssh remote-host python3 -",
     ]) {
       const r = preTool("run_command", { CommandLine: okCmd });
       assert.equal(r.decision, "allow", `Expected allow for cmd: ${okCmd}`);
@@ -175,9 +245,12 @@ try {
     for (const badCmd of [
       "pytest -q",
       "npm test -- tests/foo.test.js",
-      `Get-Content "${join(demoRoot, "web", "index.html")}"`,
-      `Select-String -Path '${join(demoRoot, "web", "*.html")}' -Pattern 'Beta'`,
-      `rg 'foo' "${demoRoot}"`,
+      `Get-Content "${join(tempRoot, "demo-project", "website", "index.html")}"`,
+      `Select-String -Path '${join(tempRoot, "demo-project", "website", "*.html")}' -Pattern 'Beta'`,
+      `rg 'foo' "${join(tempRoot, "demo-project")}"`,
+      'grep -rn "foo" src/',
+      `cat "${join(tempRoot, "demo-project", "api", "main.py")}"`,
+      'ssh remote-host "echo ok; cat C:\\\\demo-data\\\\secret.txt"',
     ]) {
       const r = preTool("run_command", { CommandLine: badCmd });
       assert.equal(r.decision, "deny", `Expected deny for cmd: ${badCmd}`);
@@ -195,7 +268,7 @@ try {
     // Large write in workspace denied
     const bigWrite = preTool(
       "write_file",
-      { Path: join(demoRoot, "foo.py"), Content: "x = 1\n".repeat(35) },
+      { Path: join(tempRoot, "demo-project", "foo.py"), Content: "x = 1\n".repeat(35) },
       { userInput: "turn-write-big" }
     );
     assert.equal(bigWrite.decision, "deny");
@@ -204,7 +277,7 @@ try {
     const bulkEdit = preTool(
       "edit_file",
       {
-        Path: join(demoRoot, "foo.py"),
+        Path: join(tempRoot, "demo-project", "foo.py"),
         Edits: [
           { Target: "a", Replacement: "b" },
           { Target: "c", Replacement: "d" },
@@ -218,14 +291,14 @@ try {
     // Single tiny edit allowed, 2nd edit in same turn denied!
     const edit1 = preTool(
       "edit_file",
-      { Path: join(demoRoot, "foo.py"), Target: "a = 1", Replacement: "a = 2" },
+      { Path: join(tempRoot, "demo-project", "foo.py"), Target: "a = 1", Replacement: "a = 2" },
       { userInput: "turn-two-edits" }
     );
     assert.equal(edit1.decision, "allow");
 
     const edit2 = preTool(
       "edit_file",
-      { Path: join(demoRoot, "bar.py"), Target: "b = 1", Replacement: "b = 2" },
+      { Path: join(tempRoot, "demo-project", "bar.py"), Target: "b = 1", Replacement: "b = 2" },
       { userInput: "turn-two-edits" }
     );
     assert.equal(edit2.decision, "deny");
@@ -249,7 +322,7 @@ try {
         toolCall: {
           id: "tc_start",
           name: "call_mcp_tool",
-          args: { ServerName: "doubao-workers_doubao", ToolName: "doubao_start", prompt: "调研 demo 任务" },
+          args: { ServerName: "doubao-workers_doubao", ToolName: "doubao_start", prompt: "调研示例项目" },
         },
       });
 
@@ -296,7 +369,8 @@ try {
     const preWait = preTool(
       "run_command",
       {
-        CommandLine: `node "${waitJobScript}" j_deadbeef --checkpoint-s 600`,
+        CommandLine:
+          `node "${waitJobScript}" j_deadbeef --checkpoint-s 900`,
       },
       { conversationId: conv }
     );
@@ -339,6 +413,57 @@ try {
     );
     rmSync(stateFile, { force: true });
     assert.equal(existsSync(stateFile), false);
+
+    // 12) 同轮并行 doubao_start(job_id) + wait-job.mjs <job_id> 防竞态误报
+    const recentFile = join(tmpdir(), "doubao-workers-jobs", `.recent-wait-${conv}.json`);
+    rmSync(recentFile, { force: true });
+    const parallelWaitCmd =
+      `node "${waitJobScript}" j_para1234`;
+    assert.equal(
+      preTool("run_command", { CommandLine: parallelWaitCmd }, { conversationId: conv }).decision,
+      "allow"
+    );
+    runGuard({
+      hookEventName: "PostToolUse",
+      conversationId: conv,
+      toolCall: { id: "tc_pw", name: "run_command", args: { CommandLine: parallelWaitCmd } },
+    });
+    // 同 job_id 的 doubao_start 稍后返回 → 不得再写 .pending-wait-*，Stop 必须放行
+    runGuard({
+      hookEventName: "PostToolUse",
+      conversationId: conv,
+      toolCall: {
+        id: "tc_ps",
+        name: "call_mcp_tool",
+        args: {
+          ServerName: "doubao-workers_doubao",
+          ToolName: "doubao_start",
+          Arguments: { job_id: "j_para1234", prompt: "并行快路径" },
+        },
+      },
+    });
+    assert.equal(existsSync(stateFile), false, "同 job_id 已并行挂载 wait-job 时不得落 .pending-wait");
+    assert.deepEqual(runGuard(stopPayload()), {});
+
+    // 不同 job_id 的 doubao_start → 必须正常落 .pending-wait 并由 Stop 拦截
+    runGuard({
+      hookEventName: "PostToolUse",
+      conversationId: conv,
+      toolCall: {
+        id: "tc_pd",
+        name: "call_mcp_tool",
+        args: {
+          ServerName: "doubao-workers_doubao",
+          ToolName: "doubao_start",
+          Arguments: { job_id: "j_diff9999", prompt: "未挂载的另一单" },
+        },
+      },
+    });
+    assert.equal(existsSync(stateFile), true, "不匹配的 job_id 必须仍落 .pending-wait");
+    const stopDiff = runGuard(stopPayload());
+    assert.equal(stopDiff.decision, "continue");
+    rmSync(stateFile, { force: true });
+    rmSync(recentFile, { force: true });
   });
 
   console.log(`\nALL ${passed}/${TOTAL} HOOK TESTS PASSED!`);

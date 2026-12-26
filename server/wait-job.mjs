@@ -3,20 +3,19 @@
  * wait-job.mjs — 零依赖语义监工与等待器，给 Antigravity 原生后台终端用（v2.0.0）。
  *
  * 用法：
- *   node wait-job.mjs <job_id|prefix(>=4)> [--checkpoint-s 600] [--heartbeat-s 30] [--missing-timeout-s 60] [--pid-gone-s 15]
- *   node wait-job.mjs --latest [--cwd <path>] [--checkpoint-s 600] [--heartbeat-s 30]
+ *   node wait-job.mjs <job_id|prefix(>=4)> [--checkpoint-s 0] [--heartbeat-s 30] [--missing-timeout-s 60] [--pid-gone-s 15]
+ *   node wait-job.mjs --latest [--cwd <path>] [--checkpoint-s 0] [--heartbeat-s 30]
  *
  * 核心特性：
- *   - 支持 queued 排队期等待（排队耗时不扣减 10 分钟检查点计时）
- *   - 实时输出高信息量心跳（工具名称 + 真实命令/文件参数 + 最新思考片段）
- *   - 默认每 600s（10 分钟）或收到 SOFT_ALERT 时以 [CHECKPOINT_REVIEW] 唤醒主控官（不杀后台豆包），
- *     输出《阶段监工简报》（Loop Engineering 自检、Plan、最近思考流、工具实录、触碰文件）
- *   - 任务终态后打印 result_payload 与 PRINCIPAL PM & ARCHITECT ACCEPTANCE GATE 尾注
+ *   - 支持 queued 排队期等待（排队耗时不扣减超时或可选检查点计时）
+ *   - 心跳写入 .wait.log（零 stdout 污染），默认静默等待直至任务终态或异常退出
+ *   - 默认 --checkpoint-s 0（关闭中途 check-in 与 SOFT_ALERT 抢先唤醒）；显式传入 --checkpoint-s N (N>0) 时才启用阶段检查点唤醒
+ *   - 任务终态后打印精简 result_payload 与 PRINCIPAL PM & ARCHITECT ACCEPTANCE GATE 尾注
  *
  * 退出码：正常完成或检查点唤醒 0；异常 / 超时 / 状态文件丢失 1。
  */
 
-import { existsSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
@@ -27,6 +26,7 @@ const VALUE_FLAGS = new Set([
   "--missing-timeout-s",
   "--pid-gone-s",
   "--cwd",
+  "--content-chars",
 ]);
 
 let jobQuery = "";
@@ -69,10 +69,17 @@ function flagNumber(name, fallback, { allowZero = false } = {}) {
 }
 
 const HEARTBEAT_MS = Math.max(1, flagNumber("--heartbeat-s", 30)) * 1000;
-const CHECKPOINT_MS = flagNumber("--checkpoint-s", 600, { allowZero: true }) * 1000;
+const CHECKPOINT_MS = flagNumber("--checkpoint-s", 0, { allowZero: true }) * 1000;
 const MISSING_TIMEOUT_MS = flagNumber("--missing-timeout-s", 60) * 1000;
 const PID_GONE_TIMEOUT_MS = flagNumber("--pid-gone-s", 15) * 1000;
 const POLL_MS = 1000;
+// 完工唤醒的正文预览预算：默认 0（不二次截断，由服务端 TRUNCATE_AT=8000 统一兜底；传正数或设 DOUBAO_WAIT_CONTENT_CHARS 时按需截断）
+const ENV_CONTENT_CHARS = Number(process.env.DOUBAO_WAIT_CONTENT_CHARS);
+const CONTENT_PREVIEW_CHARS = flagValues.has("--content-chars")
+  ? Math.max(0, Number(flagValues.get("--content-chars")) || 0)
+  : Number.isFinite(ENV_CONTENT_CHARS) && process.env.DOUBAO_WAIT_CONTENT_CHARS !== undefined
+    ? Math.max(0, ENV_CONTENT_CHARS)
+    : 0;
 
 if (!useLatest && !jobQuery) {
   process.stdout.write(
@@ -156,6 +163,16 @@ function out(line) {
 let resolvedJobId = "";
 let resolvedStatePath = "";
 
+// 心跳/挂载流水只写临时日志文件，不再灌进主控 stdout 上下文
+function logLine(line) {
+  try {
+    const logPath = join(STATE_DIR, `${resolvedJobId || "wait-job"}.wait.log`);
+    appendFileSync(logPath, `[${stamp()}] ${line}\n`, "utf8");
+  } catch {
+    /* ignore */
+  }
+}
+
 function resolveTarget() {
   if (resolvedStatePath && existsSync(resolvedStatePath)) {
     return { ok: true, id: resolvedJobId, path: resolvedStatePath };
@@ -199,7 +216,7 @@ function resolveTarget() {
     const pick = candidates[0];
     resolvedJobId = pick.id;
     resolvedStatePath = pick.path;
-    out(`[${stamp()}] --latest 自动挂载: ${resolvedJobId} (status=${pick.status}, cwd=${pick.cwd || "?"})`);
+    logLine(`--latest 自动挂载: ${resolvedJobId} (status=${pick.status}, cwd=${pick.cwd || "?"})`);
     return { ok: true, id: resolvedJobId, path: resolvedStatePath };
   }
 
@@ -222,7 +239,7 @@ function resolveTarget() {
     if (files.length === 1) {
       resolvedJobId = files[0].slice(0, -5);
       resolvedStatePath = join(STATE_DIR, files[0]);
-      out(`[${stamp()}] 前缀匹配成功: "${jobQuery}" -> ${resolvedJobId}`);
+      logLine(`前缀匹配成功: "${jobQuery}" -> ${resolvedJobId}`);
       return { ok: true, id: resolvedJobId, path: resolvedStatePath };
     }
     if (files.length > 1) {
@@ -247,11 +264,11 @@ let pidAnnounced = false;
 function printStart(state) {
   const pid = state?.pid ?? "?";
   const ckText = CHECKPOINT_MS > 0 ? `${Math.round(CHECKPOINT_MS / 1000)}s` : "off";
-  out(
-    `[${stamp()}] wait-job 已挂载 job=${resolvedJobId} status=${state?.status ?? "?"} mode=${state?.mode ?? "?"} profile=${state?.task_profile ?? "open"} pid=${pid} cwd=${state?.cwd ?? "?"}`
+  logLine(
+    `wait-job 已挂载 job=${resolvedJobId} status=${state?.status ?? "?"} mode=${state?.mode ?? "?"} profile=${state?.task_profile ?? "open"} pid=${pid} cwd=${state?.cwd ?? "?"}`
   );
-  out(
-    `[${stamp()}] 轮询 ${resolvedStatePath}（1s/次，零网络消耗）；心跳 ${HEARTBEAT_MS / 1000}s/行；检查点 ${ckText}`
+  logLine(
+    `轮询 ${resolvedStatePath}（1s/次，零网络消耗）；心跳 ${HEARTBEAT_MS / 1000}s/行仅写本日志；检查点 ${ckText}`
   );
   lastBeatAt = Date.now();
   startLinePrinted = true;
@@ -263,7 +280,7 @@ function wakeCheckpoint(state, reasonLabel) {
   out("=== [CHECKPOINT_REVIEW] 阶段监工简报（后台任务仍在继续运行，未被中断） ===");
   out(`触发原因: ${reasonLabel}`);
   out(
-    `任务概况: job_id=${resolvedJobId} | session_id=${state?.session_id ?? "(绑定中)"} | 已运行=${mmss(totalRunMs)} | calls=${state?.tool_calls_count ?? 0} | consecutive_errors=${state?.consecutive_tool_errors ?? 0}`
+    `任务概况: job_id=${resolvedJobId} | session_id=${state?.session_id ?? "(绑定中)"} | acp_session_id=${state?.acp_session_id ?? "(绑定中)"} | 已运行=${mmss(totalRunMs)} | calls=${state?.tool_calls_count ?? 0} | consecutive_errors=${state?.consecutive_tool_errors ?? 0}`
   );
 
   out("");
@@ -332,28 +349,140 @@ function wakeCheckpoint(state, reasonLabel) {
   process.exit(0);
 }
 
+function extractOpenQuestions(text) {
+  const src = String(text || "");
+  if (!src.trim()) return "";
+  const headingRe = /(?:^|\n)[ \t]{0,3}(?:#{1,6}[ \t]*)?(?:\*\*)?[^\n]{0,40}(?:Open Questions|待确认问题)[^\n]{0,40}\n/gi;
+  let match = null;
+  for (const m of src.matchAll(headingRe)) match = m; // 取最后一个同名小节，避免误抓 "Loop 记录与待确认问题" 等混合标题
+  if (!match) {
+    const im = /(?:Open Questions|待确认问题)[ \t]*[:：][ \t]*([^\n]+)/i.exec(src);
+    return im ? im[1].trim().slice(0, 900) : "";
+  }
+  const tail = src.slice(match.index + match[0].length);
+  const collected = [];
+  for (const line of tail.split(/\r?\n/)) {
+    if (/^[ \t]{0,3}#{1,6}[ \t]+/.test(line) || /^[ \t]*\[Loop[ \t]+\d+/i.test(line) || /^[ \t]*-{3,}[ \t]*$/.test(line)) {
+      break;
+    }
+    collected.push(line);
+    if (collected.join("\n").length >= 900) break;
+  }
+  return collected.join("\n").trim().slice(0, 900);
+}
+
+function buildContentPreview(text) {
+  const src = String(text || "");
+  if (CONTENT_PREVIEW_CHARS <= 0 || src.length <= CONTENT_PREVIEW_CHARS) {
+    return { text: src, truncated: false };
+  }
+  const headLen = Math.max(0, Math.floor(CONTENT_PREVIEW_CHARS * 0.6));
+  const tailLen = Math.max(0, CONTENT_PREVIEW_CHARS - headLen);
+  const omitted = src.length - headLen - tailLen;
+  return {
+    text: `${src.slice(0, headLen)}\n…[中段省略 ${omitted} 字符]…\n${src.slice(src.length - tailLen)}`,
+    truncated: true,
+  };
+}
+
+function buildExtrasLine(p) {
+  const pairs = [];
+  const push = (key, val) => {
+    if (val === undefined || val === null || val === false || val === "" || val === 0) return;
+    pairs.push(`"${key}": ${JSON.stringify(val)}`);
+  };
+  push("session_turns", p.session_turns);
+  push("steer_count", p.steer_count);
+  push("permission_denied_count", p.permission_denied_count);
+  push("session_compacted", p.session_compacted === true ? true : undefined);
+  push("session_rotated", p.session_rotated === true ? true : undefined);
+  push("session_resume_fallback", p.session_resume_fallback === true ? true : undefined);
+  push("loop_detected", p.loop_detected === true ? true : undefined);
+  push("timed_out", p.timed_out === true ? true : undefined);
+  push("stuck_timeout", p.stuck_timeout === true ? true : undefined);
+  push("truncated", p.truncated === true ? true : undefined);
+  push("session_resume_error", p.session_resume_error);
+  push("warning", p.warning);
+  return pairs.length ? `{${pairs.join(", ")}}` : "";
+}
+
+function collectLoopLines(payload, state, content) {
+  const lines = [];
+  const loops = Array.isArray(payload?.loop_summaries)
+    ? payload.loop_summaries
+    : Array.isArray(state?.loop_summaries)
+      ? state.loop_summaries
+      : [];
+  for (const lp of loops.slice(-10)) {
+    if (lp && typeof lp === "object") {
+      lines.push(`[Loop ${lp.loop ?? "?"} · ${lp.label || lp.kind || "阶段"}] ${lp.text || ""}`.trim());
+    }
+  }
+  if (!lines.length && content) {
+    for (const m of String(content).matchAll(/\[Loop\s+\d+\s*·[^\]]+\][^\n]*/g)) {
+      const cleaned = m[0].replace(/^[`*_]+|[`*_]+$/g, "").trim();
+      if (cleaned) lines.push(cleaned);
+    }
+  }
+  return lines.slice(-10);
+}
+
 function finish(state) {
   const payload = state?.result_payload ?? null;
+  const p = payload || {};
   const status = state?.status ?? "unknown";
-  out("");
-  out("=== DOUBAO WORKER FINISHED ===");
-  out(
-    `状态 status=${status} exit_code=${payload?.exit_code ?? "?"} 用时=${mmss(Date.now() - t0)} session_id=${payload?.session_id ?? state?.session_id ?? "?"} reused=${payload?.session_reused ?? "?"} ephemeral=${payload?.session_ephemeral ?? "?"}`
+  const exitCode = p.exit_code ?? state?.exit_code ?? (status === "done" ? 0 : 1);
+  const sessionId = p.session_id ?? state?.session_id ?? "?";
+  const acpSessionId = p.acp_session_id ?? state?.acp_session_id ?? "?";
+  const toolCalls = p.tool_calls_count ?? state?.tool_calls_count ?? 0;
+  const durationMs = p.duration_ms ?? state?.duration_ms ?? "?";
+  const lines = [];
+  lines.push("=== DOUBAO WORKER FINISHED ===");
+  lines.push(
+    `status=${status} exit_code=${exitCode} duration_ms=${durationMs} session_id=${sessionId} acp_session_id=${acpSessionId} tool_calls_count=${toolCalls} job_id=${resolvedJobId}`
   );
-  if (payload) {
-    out(JSON.stringify(payload, null, 2));
-  } else {
-    out("（状态文件里没有 result_payload，请用 doubao_check 兜底取结果）");
+  const flags = [];
+  if (p.session_reused !== undefined) flags.push(`reused=${Boolean(p.session_reused)}`);
+  if (p.session_ephemeral !== undefined) flags.push(`ephemeral=${Boolean(p.session_ephemeral)}`);
+  if (p.session_source !== undefined) flags.push(`source=${p.session_source}`);
+  if (flags.length) lines.push(flags.join(" "));
+  const extras = buildExtrasLine(p);
+  if (extras) lines.push(extras);
+  for (const line of collectLoopLines(p, state, p.content)) lines.push(line);
+  const files = Array.isArray(p.files_touched)
+    ? p.files_touched
+    : Array.isArray(state?.files_touched)
+      ? state.files_touched
+      : [];
+  if (files.length) lines.push(`files_touched: ${files.join(", ")}`);
+  const oq = extractOpenQuestions(p.content || "");
+  if (oq) lines.push(`Open Questions:\n${oq}`);
+  if (p.is_error || status === "error" || status === "cancelled") {
+    if (p.error_message) lines.push(`error_message: ${String(p.error_message).slice(0, 800)}`);
+    if (p.error_hint) lines.push(`error_hint: ${p.error_hint}`);
+    if (p.loop_reason) lines.push(`loop_reason: ${p.loop_reason}`);
+    if (p.warning) lines.push(`warning: ${p.warning}`);
+    const stderrText = String(p.stderr_detail || p.stderr_tail || "").trim();
+    if (stderrText) lines.push(`stderr_tail: ${stderrText.slice(-1200)}`);
   }
-  out("");
-  out("=== PRINCIPAL PM & ARCHITECT ACCEPTANCE GATE (MANDATORY) ===");
-  out("主控向用户汇报前，必须以 Principal PM 标准完成验收闭环：");
-  out("1. 实质交付核查：核对最后一轮 [Loop N · 验证结果]、git_diff_stat 与关键产物，确认真正解决意图且无数据/逻辑缺口；");
-  out("2. Open Questions 主动追单：若豆包提出疑问、未验证分支或数据源缺口且影响交付、主控可拍板决定，立即在同一会话追加派发 doubao_start 闭环解决（绝不当传话筒甩给用户）；");
-  out("3. 异常现场保留：若出现 loop_detected / stuck_timeout / timed_out / is_error，优先基于保留的 session_id 续接修复或纠偏；");
-  out("4. 仅在真实涉及用户个人偏好取舍或 L3 高危审批时，整理完备事实与明确推荐项再请示用户。");
-  const ok = status === "done" && !payload?.is_error && (payload?.exit_code ?? 0) === 0;
-  out(`=== END (${ok ? "exit 0" : "exit 1"}) ===`);
+  if (p.content) {
+    const preview = buildContentPreview(p.content);
+    lines.push("--- content ---");
+    lines.push(preview.text);
+    if (preview.truncated) {
+      const more = p.report_path ? `report_path=${p.report_path}` : `doubao_check(job_id=${resolvedJobId})`;
+      lines.push(`[内容预览已精简：${String(p.content).length} → ${preview.text.length} 字符；全文取 ${more}]`);
+    } else if (p.report_path) {
+      lines.push(`report_path: ${p.report_path}`);
+    }
+  } else if (!payload) {
+    lines.push("（状态文件里没有 result_payload，请用 doubao_check 兜底取结果）");
+  }
+  lines.push("=== PRINCIPAL PM & ARCHITECT ACCEPTANCE GATE (MANDATORY) ===");
+  if (p.orchestrator_guard) lines.push(p.orchestrator_guard);
+  const ok = status === "done" && !p.is_error && (exitCode ?? 0) === 0;
+  lines.push(`=== END (${ok ? "exit 0" : "exit 1"}) ===`);
+  out(lines.join("\n"));
   process.exit(ok ? 0 : 1);
 }
 
@@ -404,7 +533,7 @@ function tick() {
     }
     if (Date.now() - lastBeatAt >= HEARTBEAT_MS) {
       lastBeatAt = Date.now();
-      out(
+      logLine(
         `[${mmss(Date.now() - t0)}] 等待状态文件出现… ${Math.round(waited / 1000)}s/${Math.round(MISSING_TIMEOUT_MS / 1000)}s`
       );
     }
@@ -420,7 +549,7 @@ function tick() {
     if (Date.now() - lastBeatAt >= HEARTBEAT_MS) {
       lastBeatAt = Date.now();
       const pos = state.queue_position ?? "?";
-      out(`[排队中 #${pos} | 已等 ${mmss(Date.now() - t0)}] 等待全局 2 并发槽位释放（排队期间不扣执行超时）...`);
+      logLine(`[排队中 #${pos} | 已等 ${mmss(Date.now() - t0)}] 等待全局并发槽位释放（排队期间不扣执行超时）`);
     }
     return;
   }
@@ -430,14 +559,14 @@ function tick() {
     return;
   }
 
-  // 进入 running 状态：开始计算本轮 10 分钟检查点计时
+  // 进入 running 状态：开始计算可选检查点计时
   if (runningSince === null) {
     runningSince = Date.now();
   }
 
   if (!pidAnnounced && state.pid) {
     pidAnnounced = true;
-    out(`[${mmss(Date.now() - runningSince)}] worker 已拉起 pid=${state.pid}，开始实时轨迹跟踪`);
+    logLine(`[${mmss(Date.now() - runningSince)}] worker 已拉起 pid=${state.pid}，开始实时轨迹跟踪`);
   }
 
   const alive = pidAlive(state.pid);
@@ -456,17 +585,20 @@ function tick() {
     pidGoneSince = 0;
   }
 
-  // 1) Tier-1 软告警优先提前唤醒（只检查未读的 soft_alert）
+  // 1) Tier-1 软告警：默认 checkpoint_s=0 时仅记入日志不打断静默等待；显式开启 --checkpoint-s N (N>0) 时才提前唤醒
   if (state.soft_alert && state.soft_alert.trigger && state.soft_alert.at) {
     const alertKey = `${state.soft_alert.trigger}@${state.soft_alert.at}`;
     if (!hasAckedAlert(resolvedJobId, alertKey)) {
       markAlertAcked(resolvedJobId, alertKey);
-      wakeCheckpoint(state, `SOFT_ALERT (${state.soft_alert.trigger}: ${state.soft_alert.reason})`);
-      return;
+      if (CHECKPOINT_MS > 0) {
+        wakeCheckpoint(state, `SOFT_ALERT (${state.soft_alert.trigger}: ${state.soft_alert.reason})`);
+        return;
+      }
+      logLine(`[soft_alert suppressed (checkpoint_s=0)] ${state.soft_alert.trigger}: ${state.soft_alert.reason}`);
     }
   }
 
-  // 2) 10 分钟（--checkpoint-s 600）例行无感检查点唤醒
+  // 2) 可选阶段检查点唤醒（仅显式传 --checkpoint-s N 且 N>0 时生效）
   if (CHECKPOINT_MS > 0 && Date.now() - runningSince >= CHECKPOINT_MS) {
     wakeCheckpoint(state, `到达 ${Math.round(CHECKPOINT_MS / 1000)}s（${Math.round(CHECKPOINT_MS / 60000)} 分钟）例行阶段检查点`);
     return;
@@ -474,11 +606,11 @@ function tick() {
 
   if (Date.now() - lastBeatAt >= HEARTBEAT_MS) {
     lastBeatAt = Date.now();
-    out(formatHeartbeatLine(state, alive));
+    logLine(formatHeartbeatLine(state, alive));
   }
 }
 
-out(`[${stamp()}] wait-job start ${useLatest ? `--latest${filterCwd ? ` cwd=${filterCwd}` : ""}` : `job_id=${jobQuery}`}`);
+logLine(`wait-job start ${useLatest ? `--latest${filterCwd ? ` cwd=${filterCwd}` : ""}` : `job_id=${jobQuery}`}`);
 const timer = setInterval(tick, POLL_MS);
 tick();
 

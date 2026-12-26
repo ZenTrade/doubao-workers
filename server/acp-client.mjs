@@ -11,7 +11,8 @@
  */
 
 import { spawn } from "node:child_process";
-import { resolve } from "node:path";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 
 const ANSI_RE = /\u001b\[[0-9;]*m/g;
@@ -59,7 +60,7 @@ export function extractLoopSummaries(text) {
   const entries = [];
   let current = null;
   const headerRe =
-    /^\s*(?:#{1,6}\s*)?(?:\*{1,2})?\[Loop\s*(\d+)\s*[·:\-|\s]*([^\]]*)\](?:\*{1,2})?[:：]?\s*(.*)$/i;
+    /^\s*(?:[-*•]\s*)?(?:#{1,6}\s*)?(?:[*_`]{1,3})?\[Loop\s*(\d+)\s*[·:\-|\s]*([^\]]*)\](?:[*_`]{1,3})?[:：]?\s*(.*)$/i;
 
   for (const line of lines) {
     const m = line.match(headerRe);
@@ -207,10 +208,131 @@ function extractRawOutputText(update) {
   return "";
 }
 
-function isMissingSessionMessage(msg) {
-  return /session.*not.*found|712017\d{3}|pull_singe_chain_uplink_body|get_conv_info_uplink_body|违反约束条件|does not exist/i.test(
+export function isMissingSessionMessage(msg) {
+  return /session.*not.*found|resource not found|has been deleted|712017\d{3}|pull_singe_chain_uplink_body|get_conv_info_uplink_body|违反约束条件|does not exist/i.test(
     String(msg || "")
   );
+}
+
+function unwrapStoredString(raw) {
+  if (typeof raw !== "string") return "";
+  const trimmed = raw.trim();
+  try {
+    const parsed = JSON.parse(trimmed);
+    if (typeof parsed === "string") return parsed.trim();
+  } catch {
+    /* plain string */
+  }
+  return trimmed.replace(/^"(.*)"$/, "$1").trim();
+}
+
+/**
+ * 豆包 CLI 本地键值库 db_storage.json 保存了 ACP 会话 UUID 与 17 位会话 ID 的双向映射：
+ *   acp:conversation:<conversationId> -> "<acp-uuid>"
+ *   acp:session:<acp-uuid>           -> {"id":"...","conversationId":"..."}
+ * ACP 协议本身不返回 conversationId，session/list 也只返回 UUID；续接必须通过该映射解析。
+ */
+export function listDoubaoCliStorePaths(opts = {}) {
+  const explicit = opts.storePath || process.env.DOUBAO_CLI_STORE_PATH || "";
+  if (explicit) return existsSync(explicit) ? [explicit] : [];
+  const localAppData =
+    opts.localAppData || process.env.DOUBAO_CLI_LOCAL_APP_DATA || process.env.LOCALAPPDATA || "";
+  if (!localAppData) return [];
+  const root = join(localAppData, "doubao_cli", "doubao-cli-pc-login");
+  if (!existsSync(root)) return [];
+  const paths = [];
+  try {
+    for (const entry of readdirSync(root)) {
+      const fp = join(root, entry, "db_storage.json");
+      if (existsSync(fp)) paths.push(fp);
+    }
+  } catch {
+    /* ignore unreadable dir */
+  }
+  return paths;
+}
+
+function readCliStoreValues(opts = {}) {
+  const merged = [];
+  for (const fp of listDoubaoCliStorePaths(opts)) {
+    try {
+      const parsed = JSON.parse(readFileSync(fp, "utf8"));
+      const values = parsed?.values;
+      if (values && typeof values === "object") merged.push(values);
+    } catch {
+      /* ignore corrupt store */
+    }
+  }
+  return merged;
+}
+
+export function resolveAcpSessionIdFromCliStore(conversationId, opts = {}) {
+  const cid = String(conversationId || "").trim();
+  if (!cid || !/^[1-9]\d{10,}$/.test(cid)) return null;
+  for (const values of readCliStoreValues(opts)) {
+    const mapped = unwrapStoredString(values[`acp:conversation:${cid}`]);
+    if (mapped) return mapped;
+  }
+  return null;
+}
+
+function parseStoredJsonObject(raw) {
+  let cur = raw;
+  for (let depth = 0; depth < 4; depth += 1) {
+    if (cur && typeof cur === "object") return cur;
+    if (typeof cur !== "string") return null;
+    const text = cur.trim();
+    if (!text) return null;
+    let parsed;
+    let ok = false;
+    try {
+      parsed = JSON.parse(text);
+      ok = true;
+    } catch {
+      ok = false;
+    }
+    if (ok) {
+      if (typeof parsed === "string") {
+        cur = parsed;
+        continue;
+      }
+      if (parsed && typeof parsed === "object") return parsed;
+    }
+    // 兼容外层多包了一层引号 / 转义字符串
+    const unquoted = text.replace(/^"(.*)"$/s, "$1").replace(/\\"/g, '"').trim();
+    if (unquoted !== text) {
+      cur = unquoted;
+      continue;
+    }
+    return null;
+  }
+  return null;
+}
+
+export function resolveSessionMetaFromCliStore(acpSessionId, opts = {}) {
+  const sid = String(acpSessionId || "").trim();
+  if (!sid) return null;
+  for (const values of readCliStoreValues(opts)) {
+    const raw = values[`acp:session:${sid}`];
+    if (!raw) continue;
+    try {
+      const parsed = parseStoredJsonObject(raw);
+      if (!parsed || typeof parsed !== "object") continue;
+      const cidRaw = String(parsed.conversationId || "").trim();
+      return {
+        id: typeof parsed.id === "string" && parsed.id.trim() ? parsed.id.trim() : sid,
+        cwd: typeof parsed.cwd === "string" ? parsed.cwd.trim() : "",
+        conversationId: /^[1-9]\d{10,}$/.test(cidRaw) ? cidRaw : null,
+      };
+    } catch {
+      /* ignore malformed session record */
+    }
+  }
+  return null;
+}
+
+export function resolveConversationIdFromCliStore(acpSessionId, opts = {}) {
+  return resolveSessionMetaFromCliStore(acpSessionId, opts)?.conversationId || null;
 }
 
 export function createAcpClient({
@@ -226,6 +348,7 @@ export function createAcpClient({
   onToolEvent = null,
   onPermissionDenied = null,
   onStderrLine = null,
+  onWarning = null,
   onExit = null,
 } = {}) {
   const args = ["acp", "serve", "-C", cwd];
@@ -243,8 +366,6 @@ export function createAcpClient({
     cwd,
     shell: false,
     windowsHide: true,
-    // POSIX 下独立进程组，保证 killProcessTree 的 process.kill(-pid, "SIGKILL") 能回收整棵进程树
-    detached: process.platform !== "win32",
     stdio: ["pipe", "pipe", "pipe"],
   });
 
@@ -539,61 +660,134 @@ export function createAcpClient({
     const configs = Array.isArray(res?.configOptions) ? res.configOptions : [];
     const curModel = configs.find((c) => c.id === "model")?.currentValue;
     const curEffort = configs.find((c) => c.id === "effort")?.currentValue;
+    const warn = (msg) => {
+      process.stderr.write(`[doubao-workers] WARN ${msg}\n`);
+      try {
+        onWarning?.(msg);
+      } catch {
+        /* 告警回调失败不影响主流程 */
+      }
+    };
     if (model && curModel && curModel !== model) {
-      await request("session/set_config_option", {
-        sessionId: acpSessionId,
-        configId: "model",
-        value: model,
-      }, 30000).catch(() => {});
+      try {
+        await request(
+          "session/set_config_option",
+          { sessionId: acpSessionId, configId: "model", value: model },
+          30000
+        );
+      } catch (err) {
+        warn(
+          `session/set_config_option(model=${model}) 失败：${err?.message || err}。当前会话模型仍为 ${curModel}，可能已静默回退到旧会话模型，请检查模型 ID 与会话状态！`
+        );
+      }
     }
     if (effort && curEffort && curEffort !== effort) {
-      await request("session/set_config_option", {
-        sessionId: acpSessionId,
-        configId: "effort",
-        value: effort,
-      }, 30000).catch(() => {});
+      try {
+        await request(
+          "session/set_config_option",
+          { sessionId: acpSessionId, configId: "effort", value: effort },
+          30000
+        );
+      } catch (err) {
+        warn(`session/set_config_option(effort=${effort}) 失败：${err?.message || err}`);
+      }
+    }
+  }
+
+  function syncConversationIdFromStore() {
+    if (conversationId || !acpSessionId) return;
+    const cid = resolveConversationIdFromCliStore(acpSessionId);
+    if (cid) {
+      conversationId = cid;
+      onConversationId?.(cid);
     }
   }
 
   async function openSession({
     acpSessionId: existingAcpId = null,
     conversationId: existingConvId = null,
+    boundCwd = null,
   } = {}) {
-    let targetAcpId = existingAcpId || null;
+    const candidates = [];
+    const addCandidate = (id, source) => {
+      const value = typeof id === "string" ? id.trim() : "";
+      if (!value || candidates.some((c) => c.id === value)) return;
+      candidates.push({ id: value, source });
+    };
 
-    if (!targetAcpId && existingConvId) {
-      // 触发 Doubao CLI store().fromConversation(conversationId, cwd) 自动建立 conversation-<id> 映射
+    addCandidate(existingAcpId, "provided");
+    // 17 位会话 ID 在 ACP 协议里不可直接 session/load，必须解析为 ACP UUID。
+    // 优先读取豆包 CLI 本地映射库（acp:conversation:<id> -> uuid）。
+    if (existingConvId) {
+      addCandidate(resolveAcpSessionIdFromCliStore(existingConvId), "cli-store");
+    }
+    // 兼容旧版/测试桩：仅当 session/list 精确返回同 ID 时采用，绝不臆造 conversation-<id>。
+    if (!candidates.length && existingConvId) {
       const listRes = await request("session/list", { cwd }, 45000).catch(() => null);
       const sessions = Array.isArray(listRes?.sessions) ? listRes.sessions : [];
       const matched =
-        sessions.find((s) => s.sessionId === `conversation-${existingConvId}`) ||
-        sessions.find((s) => s.sessionId === existingConvId);
-      targetAcpId = matched ? matched.sessionId : `conversation-${existingConvId}`;
+        sessions.find((s) => s?.sessionId === `conversation-${existingConvId}`) ||
+        sessions.find((s) => s?.sessionId === existingConvId);
+      if (matched) addCandidate(matched.sessionId, "session-list");
     }
 
-    if (targetAcpId) {
+    let lastMissingError = null;
+    const tried = [];
+    for (const cand of candidates) {
+      tried.push(cand.id);
       replayingHistory = true;
       try {
+        const storedMeta = resolveSessionMetaFromCliStore(cand.id);
+        const loadCwd =
+          storedMeta?.cwd && storedMeta.cwd.trim()
+            ? storedMeta.cwd.trim()
+            : (boundCwd && String(boundCwd).trim()) || cwd;
         const res = await request(
           "session/load",
-          { sessionId: targetAcpId, cwd, mcpServers: [] },
+          { sessionId: cand.id, cwd: loadCwd, mcpServers: [] },
           60000
         );
-        acpSessionId = targetAcpId;
+        acpSessionId = cand.id;
         if (existingConvId && !conversationId) {
           conversationId = existingConvId;
         }
+        syncConversationIdFromStore();
         await applyModelAndEffort(res);
-        return { acpSessionId, conversationId, reused: true, raw: res };
+        return {
+          acpSessionId,
+          conversationId,
+          reused: true,
+          resumedFrom: cand.source,
+          raw: res,
+        };
+      } catch (err) {
+        if (err?.isMissingSession || isMissingSessionMessage(err?.message)) {
+          lastMissingError = err;
+          continue;
+        }
+        throw err;
       } finally {
         replayingHistory = false;
       }
     }
 
+    if (candidates.length || existingConvId || existingAcpId) {
+      const detail = lastMissingError?.message || "未解析到可用的 ACP 会话 ID";
+      const message = `ACP 会话续接失败（conversationId=${existingConvId || "?"}, tried=${tried.join(", ") || "none"}）：${detail}`;
+      const err = new Error(message);
+      err.code = lastMissingError?.code ?? -32002;
+      err.isMissingSession = true;
+      err.triedSessionIds = tried;
+      err.conversationId = existingConvId || null;
+      err.cause = lastMissingError;
+      throw err;
+    }
+
     const res = await request("session/new", { cwd, mcpServers: [] }, 60000);
     acpSessionId = res.sessionId;
+    syncConversationIdFromStore();
     await applyModelAndEffort(res);
-    return { acpSessionId, conversationId, reused: false, raw: res };
+    return { acpSessionId, conversationId, reused: false, resumedFrom: null, raw: res };
   }
 
   async function promptTurn(text) {

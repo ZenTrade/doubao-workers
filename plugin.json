@@ -1,7 +1,7 @@
 {
   "name": "doubao-workers",
   "displayName": "Doubao DeepSeek Workers",
-  "description": "Use Antigravity as Principal PM & Architect while delegating deep research, cross-file engineering, and verification subtasks to Doubao CLI (DeepSeek V4.1 Flash) over native ACP v1 with real-time thinking visibility, cross-conversation 2-concurrency slot queueing, 10-minute checkpoints, Loop Engineering self-verification, and mid-flight steering.",
+  "description": "Use Antigravity as Principal PM & Architect while delegating deep research, cross-file engineering, and verification subtasks to Doubao CLI (DeepSeek V4.1 Flash) over native ACP v1 with real-time thinking visibility, cross-conversation 2-concurrency slot queueing, completion-only wakeups, true per-workspace session reuse, dynamic small-file budget gate, parallel job_id dispatch, Loop Engineering self-verification, and on-demand steering.",
   "version": "2.0.0",
   "author": "ZenTrade",
   "homepage": "https://github.com/ZenTrade/doubao-workers",
